@@ -3,7 +3,7 @@ gitlab:
 
 model:
   provider: openai
-  id: gpt-5.4-mini
+  id: gpt-6-luna
   reasoning_effort: medium
   timeout_seconds: 90
 
