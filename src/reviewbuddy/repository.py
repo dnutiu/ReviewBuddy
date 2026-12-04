@@ -1,0 +1,242 @@
+import base64
+import os
+import re
+import selectors
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .config import ReviewConfig
+from .gitlab import DiffRefs
+
+HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+class GitError(RuntimeError):
+    pass
+
+
+class OutputLimit(GitError):
+    pass
+
+
+def git(
+    cwd: Path, *args: str, token: str | None = None, limit: int = 1024 * 1024
+) -> bytes:
+    config = {
+        "core.hooksPath": os.devnull,
+        "credential.helper": "",
+        "http.followRedirects": "false",
+        "protocol.allow": "never",
+        "protocol.https.allow": "always",
+    }
+    if token is not None:
+        auth = base64.b64encode(f"oauth2:{token}".encode()).decode()
+        config["http.extraHeader"] = f"Authorization: Basic {auth}"
+    env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_COUNT": str(len(config)),
+        "LC_ALL": "C",
+    }
+    for index, (key, value) in enumerate(config.items()):
+        env[f"GIT_CONFIG_KEY_{index}"] = key
+        env[f"GIT_CONFIG_VALUE_{index}"] = value
+
+    deadline = time.monotonic() + 180
+    with subprocess.Popen(
+        ["git", "--literal-pathspecs", *args],
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as process, selectors.DefaultSelector() as selector:
+        assert process.stdout is not None
+        selector.register(process.stdout, selectors.EVENT_READ)
+        output = bytearray()
+        try:
+            while selector.select(max(0, deadline - time.monotonic())):
+                chunk = os.read(process.stdout.fileno(), min(65536, limit + 1 - len(output)))
+                if not chunk:
+                    break
+                output.extend(chunk)
+                if len(output) > limit:
+                    raise OutputLimit("Git output exceeded the review limit")
+                if time.monotonic() >= deadline:
+                    raise GitError("Git operation timed out")
+            else:
+                raise GitError("Git operation timed out")
+            if process.wait(timeout=max(0.1, deadline - time.monotonic())) != 0:
+                raise GitError(f"Git {args[0]} failed")
+        except subprocess.TimeoutExpired:
+            raise GitError("Git operation timed out") from None
+        finally:
+            if process.poll() is None:
+                process.kill()
+    return bytes(output)
+
+
+@dataclass
+class FileDiff:
+    old_path: str
+    new_path: str
+    before_mode: str
+    after_mode: str
+    patch: str = ""
+    additions: set[int] = field(default_factory=set)
+    removals: set[int] = field(default_factory=set)
+
+    def set_patch(self, patch: str) -> None:
+        self.patch = patch
+        old_line = new_line = 0
+        in_hunk = False
+        for line in patch.split("\n"):
+            if hunk := HUNK.match(line):
+                old_line, new_line = map(int, hunk.groups())
+                in_hunk = True
+            elif in_hunk and line.startswith("+"):
+                self.additions.add(new_line)
+                new_line += 1
+            elif in_hunk and line.startswith("-"):
+                self.removals.add(old_line)
+                old_line += 1
+            elif in_hunk and line.startswith(" "):
+                old_line += 1
+                new_line += 1
+
+
+@dataclass
+class Patch:
+    files: list[FileDiff] = field(default_factory=list)
+    limitations: list[str] = field(default_factory=list)
+
+
+class Repository:
+    def __init__(self, path: Path, refs: DiffRefs):
+        self.path = path
+        self.refs = refs
+
+    @classmethod
+    def checkout(
+        cls, cache: Path, origin_key: str, project_id: int, iid: int,
+        url: str, token: str, refs: DiffRefs,
+    ) -> "Repository":
+        cache = cache / origin_key
+        cache.mkdir(parents=True, exist_ok=True)
+        path = cache / str(project_id)
+        if not path.exists():
+            with tempfile.TemporaryDirectory(dir=cache, prefix="clone-") as temp:
+                git(cache, "clone", "--no-checkout", "--no-tags", "--single-branch",
+                    "--template=", "--", url, temp, token=token)
+                Path(temp).rename(path)
+
+        ref = f"refs/reviewbuddy/mr-{iid}"
+        git(path, "fetch", "--no-tags", "--no-recurse-submodules", "--", url,
+            f"+refs/merge-requests/{iid}/head:{ref}", token=token)
+        if git(path, "rev-parse", "--verify", ref).decode().strip() != refs.head_sha:
+            raise GitError("The merge request ref moved")
+        git(path, "checkout", "--detach", "--force", "--no-recurse-submodules", refs.head_sha)
+        git(path, "cat-file", "-e", f"{refs.base_sha}^{{commit}}")
+        return cls(path, refs)
+
+    def patch(self, config: ReviewConfig) -> Patch:
+        patch = Patch()
+        revs = (self.refs.base_sha, self.refs.head_sha)
+        options = ("--find-renames", "--no-ext-diff", "--no-textconv")
+        try:
+            raw = git(self.path, "diff", "--raw", "-z", *options, *revs, "--")
+        except OutputLimit:
+            return Patch(limitations=["The changed-file list exceeded the review limit."])
+
+        fields = iter(raw.rstrip(b"\0").split(b"\0")) if raw else iter(())
+        remaining = config.max_patch_bytes
+        for index, entry in enumerate(fields):
+            if index >= config.max_files:
+                patch.limitations.append("Additional files exceeded the configured file limit.")
+                break
+            before, after, _, _, status = entry.decode("ascii").split()
+            old_path = next(fields)
+            new_path = next(fields) if status.startswith(("R", "C")) else old_path
+            try:
+                file = FileDiff(old_path.decode(), new_path.decode(), before[1:], after)
+            except UnicodeDecodeError:
+                patch.limitations.append("A changed path could not be decoded as UTF-8.")
+                continue
+            patch.files.append(file)
+            if "160000" in (file.before_mode, file.after_mode):
+                patch.limitations.append(f"Submodule contents are unavailable for {file.new_path}.")
+                continue
+            paths = [file.old_path]
+            if file.new_path != file.old_path:
+                paths.append(file.new_path)
+            try:
+                data = git(
+                    self.path, "diff", "--patch", "--no-color",
+                    *options, *revs, "--", *paths, limit=remaining,
+                )
+                # Git pathspecs also match descendants when a file becomes a directory.
+                headers = sum(line.startswith(b"diff --git ") for line in data.split(b"\n"))
+                if headers != 1:
+                    patch.limitations.append(f"Patch unavailable for {file.new_path}.")
+                elif b"\x00" in data or any(
+                    line.startswith(b"Binary files ") for line in data.split(b"\n")
+                ):
+                    patch.limitations.append(f"Binary change in {file.new_path}.")
+                elif b"version https://git-lfs.github.com/spec/v1" in data:
+                    patch.limitations.append(f"Git LFS content is unavailable for {file.new_path}.")
+                else:
+                    file.set_patch(data.decode())
+                    remaining -= len(data)
+            except (OutputLimit, UnicodeDecodeError):
+                patch.limitations.append(f"Patch unavailable within the review limits for {file.new_path}.")
+        if not patch.files and not patch.limitations:
+            patch.limitations.append("The merge request has no file changes.")
+        return patch
+
+    def read_file(self, path: str, revision: str, start_line: int, line_count: int) -> str:
+        """Read up to 200 lines of a tracked text file from base or head."""
+        if revision not in {"base", "head"} or start_line < 1 or not 1 <= line_count <= 200:
+            return "Use revision base or head, start_line >= 1, and 1 to 200 lines."
+        if not path or "\x00" in path or any(part in {"", ".", ".."} for part in path.split("/")):
+            return "Use a repository-relative tracked file path."
+        sha = self.refs.base_sha if revision == "base" else self.refs.head_sha
+        try:
+            entry = git(self.path, "ls-tree", "-z", "--full-tree", sha, "--", path, limit=8192)
+            if not entry or entry.count(b"\0") != 1:
+                return "No tracked file at that path in this revision."
+            metadata, name = entry[:-1].split(b"\t", 1)
+            mode, kind, oid = metadata.split()
+            if name != path.encode() or kind != b"blob" or mode not in {b"100644", b"100755"}:
+                return "This path is unavailable as a regular tracked file."
+            data = git(self.path, "cat-file", "blob", oid.decode(), limit=256 * 1024)
+            if b"\x00" in data:
+                return "This file is binary."
+            lines = data.decode().split("\n")
+            content = "\n".join(
+                f"{number}: {line}"
+                for number, line in enumerate(lines[start_line - 1:start_line - 1 + line_count], start_line)
+            )
+            if len(content) > 16000:
+                return content[:16000] + "\n[Output truncated. Request fewer lines.]"
+            return content or "The requested lines are outside the file."
+        except (GitError, UnicodeError):
+            return "This file could not be read as UTF-8 within the file size limit."
+
+    def list_files(self, prefix: str = "", offset: int = 0) -> str:
+        """List up to 100 tracked paths under a directory at the MR head."""
+        prefix = prefix.rstrip("/")
+        if offset < 0 or "\x00" in prefix or any(part in {".", ".."} for part in prefix.split("/")):
+            return "Use a repository-relative directory and a nonnegative offset."
+        paths = [prefix] if prefix else []
+        try:
+            output = git(self.path, "ls-tree", "-r", "-z", "--name-only",
+                         self.refs.head_sha, "--", *paths)
+        except GitError:
+            return "Directory listing unavailable. Use a narrower prefix."
+        names = output.decode(errors="replace").rstrip("\0").split("\0") if output else []
+        return "\n".join(names[offset:offset + 100])[:12000] or "No matching paths."

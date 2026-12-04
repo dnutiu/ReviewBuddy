@@ -1,19 +1,24 @@
 [project]
 name = "reviewbuddy"
 version = "0.1.0"
-description = "Add your description here"
+description = "Self-hosted Agno code reviewer for GitLab merge requests"
 readme = "README.md"
 authors = [
     { name = "Denis-Cosmin Nutiu", email = "dnutiu@nuculabs.dev" }
 ]
 requires-python = ">=3.15"
 dependencies = [
-    "agno>=3.2.1",
-    "sqlalchemy>=2.1.9",
+    "agno>=3.2.1,<4",
+    "httpx>=0.29,<1",
+    "openai>=3.51,<4",
+    "pydantic>=2.14,<3",
+    "pydantic-settings[yaml]>=2.16,<3",
+    "starlette>=1.10,<2",
+    "uvicorn>=0.54,<1",
 ]
 
 [project.scripts]
-reviewbuddy = "reviewbuddy:main"
+reviewbuddy = "reviewbuddy.main:main"
 
 [build-system]
 requires = ["uv_build>=0.13.7,<0.14.0"]

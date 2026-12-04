@@ -1,0 +1,84 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: reviewbuddy-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reviewbuddy
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: reviewbuddy
+  template:
+    metadata:
+      labels:
+        app: reviewbuddy
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: reviewbuddy
+          image: registry.example.com/reviewbuddy:0.1.0
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: REVIEWBUDDY_CONFIG
+              value: /etc/reviewbuddy/config.yaml
+          envFrom:
+            - secretRef:
+                name: reviewbuddy-secrets
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /etc/reviewbuddy
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: reviewbuddy-data
+        - name: config
+          configMap:
+            name: reviewbuddy-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: reviewbuddy
+spec:
+  selector:
+    app: reviewbuddy
+  ports:
+    - port: 8000
+      targetPort: http

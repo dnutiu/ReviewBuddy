@@ -1,0 +1,24 @@
+services:
+  reviewbuddy:
+    build: .
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 60s
+    ports:
+      - "8000:8000"
+    environment:
+      REVIEWBUDDY_CONFIG: /etc/reviewbuddy/config.yaml
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY}
+      GITLAB_TOKEN: ${GITLAB_TOKEN:?Set GITLAB_TOKEN}
+      GITLAB_WEBHOOK_TOKEN: ${GITLAB_WEBHOOK_TOKEN:?Set GITLAB_WEBHOOK_TOKEN}
+    volumes:
+      - reviewbuddy-data:/data
+      - type: bind
+        source: ./config.yaml
+        target: /etc/reviewbuddy/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  reviewbuddy-data:
