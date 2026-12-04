@@ -1,0 +1,62 @@
+import asyncio
+import fcntl
+import hashlib
+import threading
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from starlette.applications import Starlette
+
+from .application.review import ReviewMergeRequest
+from .application.worker import work
+from .config import Secrets, Settings
+from .infrastructure.agno import AgnoReviewEngine
+from .infrastructure.git import GitCheckout
+from .infrastructure.gitlab import GitLabGateway
+from .infrastructure.sqlite import SqliteProjectMemoryRepository, SqliteReviewRepository
+from .interfaces.web import create_web_app
+
+
+def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlette:
+    @asynccontextmanager
+    async def lifespan(app: Starlette) -> AsyncIterator[None]:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        with (data_dir / "worker.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("ReviewBuddy already has a worker using this data directory") from None
+
+            gitlab_url = settings.gitlab.url
+            origin = hashlib.sha256(gitlab_url.encode()).hexdigest()[:20]
+            jobs = SqliteReviewRepository(data_dir / f"jobs-{origin}.sqlite3")
+            if project_id := settings.gitlab.legacy_project_id:
+                legacy = hashlib.sha256(f"{gitlab_url}/{project_id}".encode()).hexdigest()[:20]
+                jobs.import_project(data_dir / f"jobs-{legacy}.sqlite3", project_id)
+            memory = SqliteProjectMemoryRepository(data_dir / "memory.sqlite3")
+
+            gitlab_token = secrets.gitlab_token.get_secret_value()
+            gitlab = GitLabGateway(gitlab_url, gitlab_token)
+            reviewer = ReviewMergeRequest(
+                merge_requests=gitlab,
+                checkout=GitCheckout(data_dir / "repositories", origin, gitlab_url, gitlab_token, settings.review),
+                engine=AgnoReviewEngine(settings, secrets.openai_api_key.get_secret_value()),
+                plans=jobs,
+                memory=memory,
+                origin=origin,
+                auto_approve=settings.review.auto_approve,
+            )
+            stop = threading.Event()
+            worker = threading.Thread(target=work, args=(reviewer, jobs, stop), daemon=True)
+            app.state.jobs = jobs
+            app.state.worker = worker
+            worker.start()
+            try:
+                yield
+            finally:
+                stop.set()
+                await asyncio.to_thread(worker.join)
+                gitlab.close()
+
+    return create_web_app(secrets.gitlab_webhook_token.get_secret_value().encode(), lifespan)

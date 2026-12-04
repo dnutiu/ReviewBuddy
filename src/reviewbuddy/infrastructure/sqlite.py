@@ -1,0 +1,192 @@
+import json
+import sqlite3
+import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+from agno.learn.schemas import EntityMemory
+
+from ..application.publication import Note, PublicationPlan
+from ..application.repositories import (
+    Job,
+    ProjectMemoryRepository,
+    ReviewJobRepository,
+    ReviewPlanRepository,
+    StoredReview,
+)
+from .diff_position import decode_position, encode_position
+
+
+class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
+    """Durable webhook queue and outbound review plans for a single worker."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        with self._connect() as db:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS jobs (
+                    key TEXT NOT NULL,
+                    project_id INTEGER NOT NULL,
+                    iid INTEGER NOT NULL,
+                    head TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    available_at REAL NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'queued',
+                    PRIMARY KEY (project_id, key)
+                );
+                CREATE INDEX IF NOT EXISTS ready_jobs ON jobs(state, available_at);
+                CREATE TABLE IF NOT EXISTS reviews (
+                    key TEXT PRIMARY KEY,
+                    plan TEXT NOT NULL,
+                    done INTEGER NOT NULL DEFAULT 0
+                );
+            """)
+            db.execute("UPDATE jobs SET state = 'queued' WHERE state = 'running'")
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        db = sqlite3.connect(self.path, timeout=5)
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def import_project(self, path: Path, project_id: int) -> None:
+        """Recover jobs and publication plans from the former per-project database."""
+        if not path.is_file():
+            return
+        with self._connect() as db:
+            db.execute("ATTACH DATABASE ? AS legacy", (str(path),))
+            db.execute(
+                """
+                INSERT OR IGNORE INTO jobs (key, project_id, iid, head, attempts, available_at, state)
+                SELECT key, ?, iid, head, attempts, available_at,
+                    CASE WHEN state = 'running' THEN 'queued' ELSE state END
+                FROM legacy.jobs
+                """,
+                (project_id,),
+            )
+            db.execute("""
+                INSERT OR IGNORE INTO reviews (key, plan, done)
+                SELECT key, plan, done FROM legacy.reviews
+                """)
+
+    def enqueue(self, key: str, project_id: int, iid: int, head: str) -> bool:
+        with self._connect() as db:
+            row = db.execute(
+                """
+                INSERT INTO jobs (key, project_id, iid, head, available_at) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, key) DO UPDATE SET state = 'queued', attempts = 0,
+                    available_at = excluded.available_at WHERE jobs.state = 'failed'
+                """,
+                (key, project_id, iid, head, time.time()),
+            )
+            return row.rowcount > 0
+
+    def claim(self) -> Job | None:
+        with self._connect() as db:
+            row = db.execute(
+                """
+                UPDATE jobs SET state = 'running', attempts = attempts + 1
+                WHERE rowid = (
+                    SELECT rowid FROM jobs WHERE state = 'queued' AND available_at <= ?
+                    ORDER BY available_at, rowid LIMIT 1
+                )
+                RETURNING key, project_id, iid, head, attempts
+                """,
+                (time.time(),),
+            ).fetchone()
+        return Job(*row) if row else None
+
+    def finish(self, job: Job) -> None:
+        with self._connect() as db:
+            db.execute(
+                "UPDATE jobs SET state = 'done' WHERE project_id = ? AND key = ?",
+                (job.project_id, job.key),
+            )
+
+    def fail(self, job: Job, retry_delay_seconds: int | None) -> None:
+        state = "failed" if retry_delay_seconds is None else "queued"
+        with self._connect() as db:
+            db.execute(
+                "UPDATE jobs SET state = ?, available_at = ? WHERE project_id = ? AND key = ?",
+                (state, time.time() + (retry_delay_seconds or 0), job.project_id, job.key),
+            )
+
+    def review(self, key: str) -> StoredReview | None:
+        with self._connect() as db:
+            row = db.execute("SELECT plan, done FROM reviews WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return None
+        data = json.loads(row[0])
+        notes = [
+            Note(item["body"], decode_position(item["position"]) if item["position"] else None)
+            for item in data["findings"]
+        ]
+        plan = PublicationPlan(notes, data["summary"], data["verdict"], data["approve"])
+        return StoredReview(plan, bool(row[1]))
+
+    def save_review(self, key: str, plan: PublicationPlan) -> None:
+        data = {
+            "findings": [
+                {"body": note.body, "position": encode_position(note.position) if note.position else None}
+                for note in plan.findings
+            ],
+            "summary": plan.summary,
+            "verdict": plan.verdict,
+            "approve": plan.approve,
+        }
+        with self._connect() as db:
+            db.execute("INSERT INTO reviews (key, plan) VALUES (?, ?)", (key, json.dumps(data)))
+
+    def complete_review(self, key: str) -> None:
+        with self._connect() as db:
+            db.execute("UPDATE reviews SET done = 1 WHERE key = ?", (key,))
+
+
+class SqliteProjectMemoryRepository(ProjectMemoryRepository):
+    """Persist Agno project entities with a bounded history for each GitLab scope."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS project_memory (
+                    namespace TEXT NOT NULL,
+                    project_id INTEGER NOT NULL,
+                    entity TEXT NOT NULL,
+                    PRIMARY KEY (namespace, project_id)
+                )
+            """)
+
+    def _entity(self, db: sqlite3.Connection, namespace: str, project_id: int) -> EntityMemory:
+        row = db.execute(
+            "SELECT entity FROM project_memory WHERE namespace = ? AND project_id = ?",
+            (namespace, project_id),
+        ).fetchone()
+        if row:
+            return EntityMemory.from_dict(json.loads(row[0]))
+        return EntityMemory(entity_id=f"project_{project_id}", entity_type="project")
+
+    def recall(self, namespace: str, project_id: int) -> list[str]:
+        with closing(sqlite3.connect(self.path)) as db:
+            entity = self._entity(db, namespace, project_id)
+        return [event["content"] for event in entity.events[-8:]]
+
+    def record(self, namespace: str, project_id: int, name: str, outcome: str) -> None:
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            entity = self._entity(db, namespace, project_id)
+            entity.name = name
+            entity.add_event(outcome)
+            entity.events = entity.events[-30:]
+            db.execute(
+                """
+                INSERT INTO project_memory VALUES (?, ?, ?)
+                ON CONFLICT(namespace, project_id) DO UPDATE SET entity = excluded.entity
+                """,
+                (namespace, project_id, json.dumps(entity.to_dict())),
+            )

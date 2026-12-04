@@ -1,21 +1,23 @@
-import re
+import json
 import sqlite3
 import unittest
 from contextlib import closing
+from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, patch
 
-import httpx
 from starlette.testclient import TestClient
 
-from reviewbuddy.agent import Finding, ReviewResult
+from reviewbuddy.application.ports import CodeCheckout, MergeRequestGateway, MergeRequestUnavailable, ReviewEngine
+from reviewbuddy.application.publication import Note, PublicationPlan
+from reviewbuddy.application.repositories import Job, StoredReview
+from reviewbuddy.application.review import ReviewMergeRequest
+from reviewbuddy.bootstrap import create_app
 from reviewbuddy.config import Secrets, Settings
-from reviewbuddy.gitlab import MARKER, DiffRefs, MergeRequest, Project
-from reviewbuddy.jobs import Job, Jobs
-from reviewbuddy.repository import FileDiff, Patch
-from reviewbuddy.review import Reviewer
-from reviewbuddy.server import create_app
+from reviewbuddy.domain.merge_requests import DiffRefs, MergeRequest, Project
+from reviewbuddy.domain.reviews import DiffPosition, FileDiff, Finding, Patch, ReviewResult
+from reviewbuddy.infrastructure.sqlite import SqliteProjectMemoryRepository, SqliteReviewRepository
 
 
 class ReviewTest(unittest.TestCase):
@@ -33,12 +35,10 @@ class ReviewTest(unittest.TestCase):
         self.secrets = Secrets(
             gitlab_token="test-pat", gitlab_webhook_token="test-hook", openai_api_key="test-key"
         )
-        self.jobs = Jobs(self.path / "jobs.sqlite3")
-        self.reviewer = Reviewer(self.settings, self.secrets, self.path, self.jobs)
-        self.reviewer.close()
-        self.gitlab = self.reviewer.gitlab = Mock()
+        self.jobs = SqliteReviewRepository(self.path / "jobs.sqlite3")
+        self.gitlab = Mock(spec=MergeRequestGateway)
         self.gitlab.project.return_value = Project(
-            id=42, path_with_namespace="org/project", namespace={"id": 7}
+            id=42, path_with_namespace="org/project", namespace_id=7
         )
         self.gitlab.published_markers.return_value = set()
         self.refs = DiffRefs(base_sha="1" * 40, start_sha="1" * 40, head_sha="2" * 40)
@@ -48,38 +48,42 @@ class ReviewTest(unittest.TestCase):
         )
         self.gitlab.merge_request.return_value = self.mr
         self.job = Job("webhook", 42, self.mr.iid, self.refs.head_sha, 1)
-        self.file = FileDiff("old.conf", "new.conf", "100644", "100644")
-        self.file.set_patch("@@ -5,1 +7,1 @@\n-old_value\n+new_value\n")
-        with_checkout = patch("reviewbuddy.review.Repository.checkout")
-        self.checkout = with_checkout.start()
-        self.checkout.return_value.patch.return_value = Patch(files=[self.file])
-        self.addCleanup(with_checkout.stop)
-        with_model = patch("reviewbuddy.review.review_code")
-        self.model = with_model.start()
-        self.addCleanup(with_model.stop)
+        file = FileDiff(
+            "old.conf", "new.conf", "@@ -5,1 +7,1 @@\n-old_value\n+new_value\n", {7}, {5},
+        )
+        self.checkout = Mock(spec=CodeCheckout)
+        self.checkout.checkout.return_value.patch.return_value = Patch(files=[file])
+        self.engine = Mock(spec=ReviewEngine)
+        self.reviewer = ReviewMergeRequest(
+            merge_requests=self.gitlab,
+            checkout=self.checkout,
+            engine=self.engine,
+            plans=self.jobs,
+            memory=SqliteProjectMemoryRepository(self.path / "memory.sqlite3"),
+            origin="test",
+            auto_approve=True,
+        )
 
     def clean_result(self):
-        self.model.return_value = ReviewResult(verdict="clean", summary="Clean.", findings=[])
+        self.engine.review.return_value = ReviewResult(verdict="clean", summary="Clean.", findings=[])
 
     def test_clean_review_approves_the_reviewed_sha(self):
         self.clean_result()
         self.gitlab.approve.return_value = True
         self.reviewer.run(self.job)
         self.gitlab.approve.assert_called_once_with(42, self.mr.iid, self.refs.head_sha)
-        self.assertIn("Approved by ReviewBuddy.", self.gitlab.publish.call_args.args[2])
+        self.assertIn("Approved by ReviewBuddy.", self.gitlab.publish.call_args.args[2].body)
 
     def test_incomplete_diff_never_approves(self):
         self.clean_result()
-        self.checkout.return_value.patch.return_value.limitations.append("Patch limit reached.")
+        self.checkout.checkout.return_value.patch.return_value.limitations.append("Patch limit reached.")
         self.reviewer.run(self.job)
         self.gitlab.approve.assert_not_called()
-        self.assertIn("Review incomplete", self.gitlab.publish.call_args.args[2])
+        self.assertIn("Review incomplete", self.gitlab.publish.call_args.args[2].body)
 
     def test_new_diff_with_same_head_is_stale(self):
         self.clean_result()
-        retargeted = self.mr.model_copy(update={
-            "diff_refs": self.refs.model_copy(update={"start_sha": "3" * 40}),
-        })
+        retargeted = replace(self.mr, diff_refs=replace(self.refs, start_sha="3" * 40))
         self.gitlab.merge_request.side_effect = [self.mr, retargeted]
         self.reviewer.run(self.job)
         self.gitlab.approve.assert_not_called()
@@ -90,22 +94,19 @@ class ReviewTest(unittest.TestCase):
             severity="medium", path="old.conf", side="old", line=5, title="Removed fallback",
             explanation="Existing clients require the fallback.", remediation="Preserve the fallback.",
         )
-        self.model.return_value = ReviewResult(verdict="findings", summary="", findings=[finding])
+        self.engine.review.return_value = ReviewResult(verdict="findings", summary="", findings=[finding])
         self.gitlab.publish.side_effect = TimeoutError
         with self.assertRaises(TimeoutError):
             self.reviewer.run(self.job)
 
-        _, _, body, position = self.gitlab.publish.call_args.args
-        self.assertEqual(position["old_path"], "old.conf")
-        self.assertEqual(position["new_path"], "new.conf")
-        self.assertEqual(position["old_line"], 5)
-        self.assertNotIn("new_line", position)
-        self.gitlab.published_markers.return_value = set(re.findall(MARKER, body))
+        _, _, note, marker = self.gitlab.publish.call_args.args
+        self.assertEqual(note.position, DiffPosition(self.refs, "old.conf", "new.conf", "old", 5))
+        self.gitlab.published_markers.return_value = {marker}
         self.gitlab.publish.reset_mock(side_effect=True)
         self.reviewer.run(self.job)
-        self.model.assert_called_once()
+        self.engine.review.assert_called_once()
         self.gitlab.publish.assert_called_once()
-        self.assertIn("1 actionable finding", self.gitlab.publish.call_args.args[2])
+        self.assertIn("1 actionable finding", self.gitlab.publish.call_args.args[2].body)
         self.gitlab.approve.assert_not_called()
 
     def test_equal_mr_iids_and_revisions_are_reviewed_separately(self):
@@ -114,9 +115,9 @@ class ReviewTest(unittest.TestCase):
         self.reviewer.run(self.job)
 
         self.gitlab.project.return_value = Project(
-            id=84, path_with_namespace="org/another-project", namespace={"id": 7}
+            id=84, path_with_namespace="org/another-project", namespace_id=7
         )
-        self.gitlab.merge_request.return_value = self.mr.model_copy(update={"target_project_id": 84})
+        self.gitlab.merge_request.return_value = replace(self.mr, target_project_id=84)
         self.reviewer.run(Job(self.job.key, 84, self.job.iid, self.job.head, 1))
 
         self.assertEqual(self.gitlab.approve.call_args_list, [
@@ -124,22 +125,18 @@ class ReviewTest(unittest.TestCase):
             call(84, self.job.iid, self.job.head),
         ])
         self.assertEqual([args[0] for args, _ in self.gitlab.publish.call_args_list], [42, 84])
-        self.assertEqual([args[2] for args, _ in self.checkout.call_args_list], [42, 84])
-        self.assertEqual([args[-1] for args, _ in self.model.call_args_list], [[], []])
+        self.assertEqual([args[0].id for args, _ in self.checkout.checkout.call_args_list], [42, 84])
+        self.assertEqual([args[-1] for args, _ in self.engine.review.call_args_list], [[], []])
         self.assertNotEqual(
-            MARKER.search(self.gitlab.publish.call_args_list[0].args[2]).group(1),
-            MARKER.search(self.gitlab.publish.call_args_list[1].args[2]).group(1),
+            self.gitlab.publish.call_args_list[0].args[3],
+            self.gitlab.publish.call_args_list[1].args[3],
         )
 
     def test_project_unavailable_to_service_account_is_not_reviewed(self):
-        request = httpx.Request("GET", "https://gitlab.example.com/api/v4/projects/42")
-        response = httpx.Response(404, request=request)
-        self.gitlab.project.side_effect = httpx.HTTPStatusError(
-            "Unavailable", request=response.request, response=response,
-        )
+        self.gitlab.project.side_effect = MergeRequestUnavailable(404)
         self.reviewer.run(self.job)
-        self.checkout.assert_not_called()
-        self.model.assert_not_called()
+        self.checkout.checkout.assert_not_called()
+        self.engine.review.assert_not_called()
         self.gitlab.publish.assert_not_called()
 
     def test_webhook_keys_are_deduplicated_within_each_target_project(self):
@@ -149,7 +146,7 @@ class ReviewTest(unittest.TestCase):
             "X-Gitlab-Token": "test-hook",
             "Idempotency-Key": "same-event-key",
         }
-        with patch("reviewbuddy.server.work", side_effect=lambda reviewer, jobs, stop: stop.wait()):
+        with patch("reviewbuddy.bootstrap.work", side_effect=lambda reviewer, jobs, stop: stop.wait()):
             with TestClient(app) as client:
                 for project_id in (42, 84):
                     payload = {
@@ -169,18 +166,30 @@ class ReviewTest(unittest.TestCase):
 
     def test_legacy_queue_recovers_running_jobs_and_publication_plans(self):
         legacy_path = self.path / "legacy.sqlite3"
+        position = {
+            "position_type": "text", **asdict(self.refs),
+            "old_path": "old.conf", "new_path": "new.conf", "old_line": 5,
+        }
+        data = {
+            "findings": [{"body": "Finding", "position": position}],
+            "summary": "Summary", "verdict": "findings", "approve": False,
+        }
         with closing(sqlite3.connect(legacy_path)) as db, db:
             db.executescript("""
                 CREATE TABLE jobs (key, iid, head, attempts, available_at, state);
                 CREATE TABLE reviews (key, plan, done);
-                INSERT INTO reviews VALUES ('finished', 'plan', 1);
             """)
             db.execute("INSERT INTO jobs VALUES ('legacy-hook', 3, ?, 1, 0, 'running')", (self.job.head,))
+            db.execute("INSERT INTO reviews VALUES ('finished', ?, 1)", (json.dumps(data),))
 
         self.jobs.import_project(legacy_path, 42)
         job = self.jobs.claim()
         self.assertEqual(job, Job("legacy-hook", 42, 3, self.job.head, 2))
-        self.assertEqual(self.jobs.review("finished"), ("plan", 1))
+        plan = PublicationPlan(
+            [Note("Finding", DiffPosition(self.refs, "old.conf", "new.conf", "old", 5))],
+            "Summary", "findings", False,
+        )
+        self.assertEqual(self.jobs.review("finished"), StoredReview(plan, True))
         self.jobs.finish(job)
 
         self.jobs.import_project(legacy_path, 42)

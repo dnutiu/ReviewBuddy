@@ -1,24 +1,26 @@
 import re
 from collections.abc import Iterator
 from typing import Annotated, Any
-from urllib.parse import quote
 
 import httpx
-from pydantic import BaseModel, Field, PositiveInt, StringConstraints, field_validator
+from pydantic import BaseModel, PositiveInt, StringConstraints, field_validator
 
-from .config import GitLabConfig
+from ..application.ports import MergeRequestUnavailable, RemoteRequestError
+from ..application.publication import Note
+from ..domain.merge_requests import COMMIT_SHA_PATTERN, DiffRefs, MergeRequest, Project
+from .diff_position import encode_position
 
-Commit = Annotated[str, StringConstraints(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")]
+Commit = Annotated[str, StringConstraints(pattern=COMMIT_SHA_PATTERN)]
 MARKER = re.compile(r"<!-- reviewbuddy:([0-9a-f]{64}:[0-9]+) -->")
 
 
-class DiffRefs(BaseModel):
+class _DiffRefsResponse(BaseModel):
     base_sha: Commit
     start_sha: Commit
     head_sha: Commit
 
 
-class MergeRequest(BaseModel):
+class _MergeRequestResponse(BaseModel):
     iid: PositiveInt
     target_project_id: PositiveInt
     state: str
@@ -29,7 +31,7 @@ class MergeRequest(BaseModel):
     source_branch: str
     target_branch: str
     sha: Commit | None = None
-    diff_refs: DiffRefs | None = None
+    diff_refs: _DiffRefsResponse | None = None
     detailed_merge_status: str | None = None
 
     @field_validator("diff_refs", mode="before")
@@ -37,53 +39,56 @@ class MergeRequest(BaseModel):
     def handle_pending_refs(cls, value: Any) -> Any:
         return value or None
 
+    def to_domain(self) -> MergeRequest:
+        refs = DiffRefs(**self.diff_refs.model_dump()) if self.diff_refs else None
+        return MergeRequest(
+            iid=self.iid,
+            target_project_id=self.target_project_id,
+            state=self.state,
+            title=self.title,
+            description=self.description,
+            source_branch=self.source_branch,
+            target_branch=self.target_branch,
+            draft=self.draft or self.work_in_progress,
+            sha=self.sha,
+            diff_refs=refs,
+            approval_pending=self.detailed_merge_status in {"checking", "approvals_syncing", "preparing"},
+        )
 
-class Project(BaseModel):
+
+class _NamespaceResponse(BaseModel):
+    id: PositiveInt
+
+
+class _ProjectResponse(BaseModel):
     id: PositiveInt
     path_with_namespace: str
-    namespace: dict[str, Any]
-
-    @property
-    def namespace_id(self) -> int:
-        return int(self.namespace["id"])
+    namespace: _NamespaceResponse
 
 
-class HookAttributes(BaseModel):
-    action: str
-    iid: PositiveInt
-    target_project_id: PositiveInt
-    last_commit: dict[str, Any] = Field(default_factory=dict)
-    oldrev: str | None = None
-
-
-class MergeRequestHook(BaseModel):
-    object_kind: str
-    object_attributes: HookAttributes
-    changes: dict[str, Any] = Field(default_factory=dict)
-
-    def should_review(self) -> bool:
-        attrs = self.object_attributes
-        if attrs.action in {"open", "reopen"}:
-            return True
-        if attrs.action != "update":
-            return False
-        return bool(attrs.oldrev or {"draft", "work_in_progress", "target_branch"} & self.changes.keys())
-
-
-class GitLab:
-    def __init__(self, config: GitLabConfig, token: str):
-        self.config = config
+class GitLabGateway:
+    def __init__(self, url: str, token: str):
         self.client = httpx.Client(
-            base_url=f"{config.url}/api/v4/",
+            base_url=f"{url}/api/v4/",
             headers={"PRIVATE-TOKEN": token},
             timeout=30,
             follow_redirects=False,
         )
         self.user_id: int | None = None
 
+    def close(self) -> None:
+        self.client.close()
+
+    @staticmethod
+    def _check_status(response: httpx.Response) -> None:
+        if not response.is_success:
+            raise RemoteRequestError(response.status_code)
+
     def _get(self, path: str) -> Any:
         response = self.client.get(path)
-        response.raise_for_status()
+        if response.status_code in {403, 404}:
+            raise MergeRequestUnavailable(response.status_code)
+        self._check_status(response)
         return response.json()
 
     @staticmethod
@@ -91,23 +96,16 @@ class GitLab:
         return f"projects/{project_id}/merge_requests/{iid}"
 
     def project(self, project_id: int) -> Project:
-        project = Project.model_validate(self._get(f"projects/{project_id}"))
+        project = _ProjectResponse.model_validate(self._get(f"projects/{project_id}"))
         if project.id != project_id:
             raise ValueError("GitLab returned an unexpected project")
-        return project
-
-    def repository_url(self, project: Project) -> str:
-        parts = project.path_with_namespace.split("/")
-        if len(parts) < 2 or any(not part or part in {".", ".."} for part in parts):
-            raise ValueError("Invalid GitLab project path")
-        path = "/".join(quote(part, safe="") for part in parts)
-        return f"{self.config.url}/{path}.git"
+        return Project(project.id, project.path_with_namespace, project.namespace.id)
 
     def merge_request(self, project_id: int, iid: int) -> MergeRequest:
-        mr = MergeRequest.model_validate(self._get(self._mr_path(project_id, iid)))
+        mr = _MergeRequestResponse.model_validate(self._get(self._mr_path(project_id, iid)))
         if mr.iid != iid or mr.target_project_id != project_id:
             raise ValueError("GitLab returned an unexpected merge request")
-        return mr
+        return mr.to_domain()
 
     def _discussions(self, project_id: int, iid: int) -> Iterator[dict[str, Any]]:
         page = "1"
@@ -116,7 +114,7 @@ class GitLab:
                 f"{self._mr_path(project_id, iid)}/discussions",
                 params={"per_page": 100, "page": page},
             )
-            response.raise_for_status()
+            self._check_status(response)
             discussions = response.json()
             yield from discussions
             next_page = response.headers.get("X-Next-Page", "")
@@ -138,22 +136,23 @@ class GitLab:
             for match in MARKER.finditer(note["body"])
         }
 
-    def publish(
-        self, project_id: int, iid: int, body: str, position: dict[str, str | int] | None = None
-    ) -> None:
+    def publish(self, project_id: int, iid: int, note: Note, marker: str) -> None:
         path = self._mr_path(project_id, iid)
-        if position:
-            response = self.client.post(f"{path}/discussions", json={"body": body, "position": position})
+        body = f"{note.body}\n\n<!-- reviewbuddy:{marker} -->"
+        if note.position:
+            response = self.client.post(
+                f"{path}/discussions", json={"body": body, "position": encode_position(note.position)}
+            )
             if response.status_code not in {400, 422}:
-                response.raise_for_status()
+                self._check_status(response)
                 return
             # A large or renamed diff can have no matching GitLab line even when it exists locally.
             body += "\n\nGitLab could not attach this finding to the diff."
-        self.client.post(f"{path}/notes", json={"body": body}).raise_for_status()
+        self._check_status(self.client.post(f"{path}/notes", json={"body": body}))
 
     def approve(self, project_id: int, iid: int, head: str) -> bool:
         response = self.client.post(f"{self._mr_path(project_id, iid)}/approve", json={"sha": head})
         if response.status_code in {400, 401, 403, 404, 405, 409, 422}:
             return False
-        response.raise_for_status()
+        self._check_status(response)
         return True

@@ -5,8 +5,8 @@ from pathlib import Path
 
 import uvicorn
 
+from .bootstrap import create_app
 from .config import Secrets, Settings
-from .server import create_app
 
 
 def main() -> None:
@@ -20,6 +20,7 @@ def main() -> None:
         port=int(os.environ.get("REVIEWBUDDY_PORT", "8000")),
         workers=1,
     )
+
 
 if __name__ == "__main__":
     main()

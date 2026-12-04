@@ -101,5 +101,18 @@ deployment after updating the ConfigMap or Secret.
   verdicts and counts, while the repository cache keeps the source locally.
   [Agno Entity Memory](https://docs.agno.com/learning/stores/entity-memory)
 
+## Architecture
+
+- `domain/` defines projects, merge request revisions, findings, and the rules
+  for validating findings and deciding whether a review is complete.
+- `application/` runs the review and publication workflow through interfaces
+  for the job queue, publication plans, project memory, code checkouts, and
+  external services.
+- `infrastructure/` implements those interfaces. `SqliteReviewRepository`
+  persists jobs and publication plans, `SqliteProjectMemoryRepository`
+  persists project memory, and `GitCheckout` handles source code clones.
+- `interfaces/` receives webhook traffic. `bootstrap.py` wires the concrete
+  adapters to the application and starts the worker.
+
 Run the local review regression tests with `uv run --locked python -m unittest
 discover -s tests`.

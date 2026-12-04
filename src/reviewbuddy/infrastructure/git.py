@@ -5,11 +5,12 @@ import selectors
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import quote
 
-from .config import ReviewConfig
-from .gitlab import DiffRefs
+from ..config import ReviewConfig
+from ..domain.merge_requests import DiffRefs, Project
+from ..domain.reviews import FileDiff, Patch
 
 HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
@@ -81,70 +82,67 @@ def git(
     return bytes(output)
 
 
-@dataclass
-class FileDiff:
-    old_path: str
-    new_path: str
-    before_mode: str
-    after_mode: str
-    patch: str = ""
-    additions: set[int] = field(default_factory=set)
-    removals: set[int] = field(default_factory=set)
-
-    def set_patch(self, patch: str) -> None:
-        self.patch = patch
-        old_line = new_line = 0
-        in_hunk = False
-        for line in patch.split("\n"):
-            if hunk := HUNK.match(line):
-                old_line, new_line = map(int, hunk.groups())
-                in_hunk = True
-            elif in_hunk and line.startswith("+"):
-                self.additions.add(new_line)
-                new_line += 1
-            elif in_hunk and line.startswith("-"):
-                self.removals.add(old_line)
-                old_line += 1
-            elif in_hunk and line.startswith(" "):
-                old_line += 1
-                new_line += 1
+def _read_hunks(file: FileDiff, patch: str) -> None:
+    file.patch = patch
+    old_line = new_line = 0
+    in_hunk = False
+    for line in patch.split("\n"):
+        if hunk := HUNK.match(line):
+            old_line, new_line = map(int, hunk.groups())
+            in_hunk = True
+        elif in_hunk and line.startswith("+"):
+            file.additions.add(new_line)
+            new_line += 1
+        elif in_hunk and line.startswith("-"):
+            file.removals.add(old_line)
+            old_line += 1
+        elif in_hunk and line.startswith(" "):
+            old_line += 1
+            new_line += 1
 
 
-@dataclass
-class Patch:
-    files: list[FileDiff] = field(default_factory=list)
-    limitations: list[str] = field(default_factory=list)
+class GitCheckout:
+    def __init__(self, cache: Path, origin: str, gitlab_url: str, token: str, config: ReviewConfig):
+        self.cache = cache / origin
+        self.gitlab_url = gitlab_url
+        self.token = token
+        self.config = config
 
+    def _repository_url(self, project: Project) -> str:
+        parts = project.path_with_namespace.split("/")
+        if len(parts) < 2 or any(not part or part in {".", ".."} for part in parts):
+            raise ValueError("Invalid GitLab project path")
+        path = "/".join(quote(part, safe="") for part in parts)
+        return f"{self.gitlab_url}/{path}.git"
 
-class Repository:
-    def __init__(self, path: Path, refs: DiffRefs):
-        self.path = path
-        self.refs = refs
-
-    @classmethod
-    def checkout(
-        cls, cache: Path, origin_key: str, project_id: int, iid: int,
-        url: str, token: str, refs: DiffRefs,
-    ) -> "Repository":
-        cache = cache / origin_key
+    def checkout(self, project: Project, iid: int, refs: DiffRefs) -> "GitRevision":
+        url = self._repository_url(project)
+        cache = self.cache
         cache.mkdir(parents=True, exist_ok=True)
-        path = cache / str(project_id)
+        path = cache / str(project.id)
         if not path.exists():
             with tempfile.TemporaryDirectory(dir=cache, prefix="clone-") as temp:
                 git(cache, "clone", "--no-checkout", "--no-tags", "--single-branch",
-                    "--template=", "--", url, temp, token=token)
+                    "--template=", "--", url, temp, token=self.token)
                 Path(temp).rename(path)
 
         ref = f"refs/reviewbuddy/mr-{iid}"
         git(path, "fetch", "--no-tags", "--no-recurse-submodules", "--", url,
-            f"+refs/merge-requests/{iid}/head:{ref}", token=token)
+            f"+refs/merge-requests/{iid}/head:{ref}", token=self.token)
         if git(path, "rev-parse", "--verify", ref).decode().strip() != refs.head_sha:
             raise GitError("The merge request ref moved")
         git(path, "checkout", "--detach", "--force", "--no-recurse-submodules", refs.head_sha)
         git(path, "cat-file", "-e", f"{refs.base_sha}^{{commit}}")
-        return cls(path, refs)
+        return GitRevision(path, refs, self.config)
 
-    def patch(self, config: ReviewConfig) -> Patch:
+
+class GitRevision:
+    def __init__(self, path: Path, refs: DiffRefs, config: ReviewConfig):
+        self.path = path
+        self.refs = refs
+        self.config = config
+
+    def patch(self) -> Patch:
         patch = Patch()
         revs = (self.refs.base_sha, self.refs.head_sha)
         options = ("--find-renames", "--no-ext-diff", "--no-textconv")
@@ -154,21 +152,21 @@ class Repository:
             return Patch(limitations=["The changed-file list exceeded the review limit."])
 
         fields = iter(raw.rstrip(b"\0").split(b"\0")) if raw else iter(())
-        remaining = config.max_patch_bytes
+        remaining = self.config.max_patch_bytes
         for index, entry in enumerate(fields):
-            if index >= config.max_files:
+            if index >= self.config.max_files:
                 patch.limitations.append("Additional files exceeded the configured file limit.")
                 break
             before, after, _, _, status = entry.decode("ascii").split()
             old_path = next(fields)
             new_path = next(fields) if status.startswith(("R", "C")) else old_path
             try:
-                file = FileDiff(old_path.decode(), new_path.decode(), before[1:], after)
+                file = FileDiff(old_path.decode(), new_path.decode())
             except UnicodeDecodeError:
                 patch.limitations.append("A changed path could not be decoded as UTF-8.")
                 continue
             patch.files.append(file)
-            if "160000" in (file.before_mode, file.after_mode):
+            if "160000" in (before[1:], after):
                 patch.limitations.append(f"Submodule contents are unavailable for {file.new_path}.")
                 continue
             paths = [file.old_path]
@@ -190,7 +188,7 @@ class Repository:
                 elif b"version https://git-lfs.github.com/spec/v1" in data:
                     patch.limitations.append(f"Git LFS content is unavailable for {file.new_path}.")
                 else:
-                    file.set_patch(data.decode())
+                    _read_hunks(file, data.decode())
                     remaining -= len(data)
             except (OutputLimit, UnicodeDecodeError):
                 patch.limitations.append(f"Patch unavailable within the review limits for {file.new_path}.")

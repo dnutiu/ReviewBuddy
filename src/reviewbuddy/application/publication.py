@@ -1,0 +1,58 @@
+import html
+import re
+from dataclasses import dataclass
+
+from ..domain.merge_requests import DiffRefs
+from ..domain.reviews import DiffPosition, ReviewDecision, Verdict
+
+
+@dataclass(frozen=True)
+class Note:
+    body: str
+    position: DiffPosition | None = None
+
+
+@dataclass(frozen=True)
+class PublicationPlan:
+    findings: list[Note]
+    summary: str
+    verdict: Verdict
+    approve: bool
+
+
+def _safe_text(value: str, limit: int) -> str:
+    text = " ".join(value[:limit].split())
+    return re.sub(r"([\\`*_{}\[\]()!#@|])", r"\\\1", html.escape(text, quote=False))
+
+
+def plan_publication(
+    decision: ReviewDecision, refs: DiffRefs, auto_approve: bool
+) -> PublicationPlan:
+    notes: list[Note] = []
+    for verified in decision.findings:
+        finding = verified.finding
+        location = _safe_text(finding.path, 500)
+        if finding.line > 0:
+            location += f" · {finding.side} line {finding.line}"
+        body = (
+            f"**[{finding.severity.upper()}]** {_safe_text(finding.title, 180)}\n\n"
+            f"**Location** {location}\n\n"
+            f"**Impact** {_safe_text(finding.explanation, 1600)}\n\n"
+            f"**Suggested fix** {_safe_text(finding.remediation, 1000)}"
+        )
+        notes.append(Note(body, verified.position))
+
+    if decision.verdict == "incomplete":
+        heading = "Review incomplete"
+    elif decision.verdict == "clean":
+        heading = "No actionable findings"
+    else:
+        heading = f"{len(notes)} actionable finding{'s' if len(notes) != 1 else ''}"
+    summary = f"**ReviewBuddy · {heading}**\n\nReviewed commit `{refs.head_sha[:12]}`."
+    if decision.summary.strip():
+        summary += f"\n\n{_safe_text(decision.summary, 700)}"
+    if decision.limitations:
+        summary += "\n\n" + "\n".join(f"- {_safe_text(reason, 500)}" for reason in decision.limitations[:10])
+        if len(decision.limitations) > 10:
+            summary += f"\n- {len(decision.limitations) - 10} additional limitations"
+    return PublicationPlan(notes, summary, decision.verdict, auto_approve and decision.verdict == "clean")
