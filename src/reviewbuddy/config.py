@@ -69,12 +69,14 @@ class ReviewConfig(Options):
 
 
 class Settings(BaseSettings):
-    """Collect model, GitLab, review, and prompt settings from YAML."""
+    """Load review settings from YAML with support for environment overrides."""
 
     model_config = SettingsConfigDict(
         extra="forbid",
         hide_input_in_errors=True,
         str_strip_whitespace=True,
+        env_nested_delimiter="__",
+        env_ignore_empty=True,
     )
 
     model: ModelConfig
@@ -92,14 +94,14 @@ class Settings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        """Locate the YAML file and let explicit values override it."""
+        """Locate the YAML file and give explicit values and the environment precedence."""
         data_dir = Path(os.environ.get("REVIEWBUDDY_DATA_DIR", "data"))
         config_path = Path(os.environ.get("REVIEWBUDDY_CONFIG", data_dir / "config.yaml"))
         if not config_path.is_file():
             if init_settings():
-                return (init_settings,)
+                return (init_settings, env_settings)
             raise FileNotFoundError(f"ReviewBuddy configuration missing at {config_path}")
-        return (init_settings, YamlConfigSettingsSource(settings_cls, yaml_file=config_path))
+        return (init_settings, env_settings, YamlConfigSettingsSource(settings_cls, yaml_file=config_path))
 
 
 class Secrets(BaseSettings):

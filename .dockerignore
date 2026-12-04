@@ -7,4 +7,6 @@
 !src/**
 **/__pycache__/
 **/*.py[cod]
+# Compose reads local environment files before the build.
 .env
+.env.*

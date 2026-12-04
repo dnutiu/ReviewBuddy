@@ -1,4 +1,5 @@
 gitlab:
+  # Docker Compose can supply this URL through GITLAB_URL in .env.
   url: https://gitlab.example.com
   mode: polling
   poll_interval_seconds: 60

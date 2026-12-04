@@ -7,13 +7,15 @@ at the base or head commit, and reports actionable
 findings as GitLab threads. It posts a summary and can optionally approve a
 fully reviewed revision with zero findings.
 
+[Test ReviewBuddy with Docker Compose](docs/user-guide.md) using the default
+`configuration.yaml` and your credentials in `.env`.
+
 ## Configure GitLab and the reviewer
 
-1. Copy `config.example.yaml` to `config.yaml`. Set `gitlab.url` to the canonical
-   HTTPS URL of your GitLab instance. The service defaults to polling. Set
-   `gitlab.mode: webhook` to enable webhooks. The file also defines the model,
-   system prompt, review instructions, and review limits. Restart the service
-   after editing it.
+1. Use `configuration.yaml` for the default polling settings. Set the GitLab
+   instance URL via `GITLAB_URL` in Compose or `gitlab.url` in the YAML. The file
+   also defines the model, system prompt, review instructions, and review
+   limits. Restart the service after editing it.
 2. Create a dedicated GitLab service account and a personal access token with
    the `api` scope. Add the account to the projects or groups it should review
    with the Developer role. The service uses this PAT for Git over HTTPS and the
@@ -30,8 +32,8 @@ fully reviewed revision with zero findings.
 
 Set `gitlab.mode: webhook` and make the server reachable from GitLab over HTTPS.
 When upgrading an existing webhook deployment, set the mode explicitly in
-`config.yaml`. Create a webhook for **Merge request events** in each project,
-or use a group webhook where your GitLab tier supports it. Point it at
+your configuration file. Create a webhook for **Merge request events** in each
+project, or use a group webhook where your GitLab tier supports it. Point it at
 `https://<reviewbuddy-host>/webhooks/gitlab` and set **Secret token** to
 `GITLAB_WEBHOOK_TOKEN`. [GitLab group webhooks](https://docs.gitlab.com/user/project/integrations/webhooks/#group-webhooks)
 
@@ -65,13 +67,7 @@ limits suppress automatic approval. [GitLab approvals API](https://docs.gitlab.c
 
 ## Run with Docker
 
-```sh
-cp config.example.yaml config.yaml
-# Edit config.yaml and supply GITLAB_TOKEN and OPENAI_API_KEY.
-docker compose up --build -d
-docker compose logs -f reviewbuddy
-```
-
+Follow the [Docker user guide](docs/user-guide.md) for a test run.
 The default Compose setup publishes no host ports. For webhook mode, set
 `gitlab.mode: webhook` and use the overlay to publish port 8000.
 
@@ -79,14 +75,17 @@ The default Compose setup publishes no host ports. For webhook mode, set
 docker compose -f compose.yaml -f compose.webhook.yaml up --build -d
 ```
 
-Compose mounts `config.yaml` read-only and stores the clone cache, work queue,
-and entity memory in the `reviewbuddy-data` volume at `/data`. With plain
-Docker, mount persistent storage at `/data` and provide `/data/config.yaml`,
-or set `REVIEWBUDDY_CONFIG` to a separate mounted config file. The container
-runs as UID/GID 10001, which needs write access to the data mount.
+Compose mounts `configuration.yaml` read-only and stores the clone cache, work
+queue, and entity memory in the `reviewbuddy-data` volume at `/data`. To keep an
+existing config file, set `REVIEWBUDDY_CONFIG_FILE=./config.yaml` in `.env`.
+With plain Docker, mount persistent storage at `/data` and provide
+`/data/config.yaml`, or set `REVIEWBUDDY_CONFIG` to a separate mounted config
+file. The container runs as UID/GID 10001, which needs write access to the
+data mount.
 
-For local development on Linux or macOS with Git, set `REVIEWBUDDY_CONFIG=config.yaml`
-and run `uv run --locked reviewbuddy`. Local state defaults to `./data`.
+For local development on Linux or macOS with Git, set
+`REVIEWBUDDY_CONFIG=configuration.yaml` and run `uv run --locked reviewbuddy`.
+Local state defaults to `./data`.
 `REVIEWBUDDY_DATA_DIR` and `REVIEWBUDDY_PORT` override the data directory and
 HTTP port. The default port is 8000. `REVIEWBUDDY_HOST` sets the bind address
 in webhook mode.
@@ -99,7 +98,7 @@ named `reviewbuddy-secrets` with the keys for the chosen mode and create the
 ConfigMap from your edited YAML.
 
 ```sh
-kubectl create configmap reviewbuddy-config --from-file=config.yaml
+kubectl create configmap reviewbuddy-config --from-file=config.yaml=configuration.yaml
 kubectl apply -f deploy/kubernetes.yaml
 ```
 
