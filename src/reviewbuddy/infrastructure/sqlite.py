@@ -19,7 +19,7 @@ from .diff_position import decode_position, encode_position
 
 
 class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
-    """Durable webhook queue and outbound review plans for a single worker."""
+    """Durable webhook queue and outbound review plans."""
 
     def __init__(self, path: Path):
         self.path = path
@@ -34,15 +34,21 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
                     attempts INTEGER NOT NULL DEFAULT 0,
                     available_at REAL NOT NULL,
                     state TEXT NOT NULL DEFAULT 'queued',
+                    failure_reason TEXT,
                     PRIMARY KEY (project_id, key)
                 );
                 CREATE INDEX IF NOT EXISTS ready_jobs ON jobs(state, available_at);
+                CREATE INDEX IF NOT EXISTS running_merge_requests
+                    ON jobs(project_id, iid) WHERE state = 'running';
                 CREATE TABLE IF NOT EXISTS reviews (
                     key TEXT PRIMARY KEY,
                     plan TEXT NOT NULL,
                     done INTEGER NOT NULL DEFAULT 0
                 );
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+            if "failure_reason" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN failure_reason TEXT")
             db.execute("UPDATE jobs SET state = 'queued' WHERE state = 'running'")
 
     @contextmanager
@@ -80,24 +86,35 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
                 """
                 INSERT INTO jobs (key, project_id, iid, head, available_at) VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(project_id, key) DO UPDATE SET state = 'queued', attempts = 0,
-                    available_at = excluded.available_at WHERE jobs.state = 'failed'
+                    failure_reason = NULL, available_at = excluded.available_at
+                    WHERE jobs.state = 'failed'
                 """,
                 (key, project_id, iid, head, time.time()),
             )
             return row.rowcount > 0
 
-    def claim(self) -> Job | None:
+    def claim(self, *, max_per_project: int) -> Job | None:
         with self._connect() as db:
             row = db.execute(
                 """
                 UPDATE jobs SET state = 'running', attempts = attempts + 1
                 WHERE rowid = (
-                    SELECT rowid FROM jobs WHERE state = 'queued' AND available_at <= ?
-                    ORDER BY available_at, rowid LIMIT 1
+                    SELECT queued.rowid FROM jobs AS queued
+                    WHERE queued.state = 'queued' AND queued.available_at <= ?
+                      AND (
+                        SELECT count(*) FROM jobs AS running
+                        WHERE running.state = 'running' AND running.project_id = queued.project_id
+                      ) < ?
+                      AND NOT EXISTS (
+                        SELECT 1 FROM jobs AS running
+                        WHERE running.state = 'running' AND running.project_id = queued.project_id
+                          AND running.iid = queued.iid
+                      )
+                    ORDER BY queued.available_at, queued.rowid LIMIT 1
                 )
-                RETURNING key, project_id, iid, head, attempts
+                RETURNING key, project_id, iid, head, attempts, failure_reason
                 """,
-                (time.time(),),
+                (time.time(), max_per_project),
             ).fetchone()
         return Job(*row) if row else None
 
@@ -114,6 +131,16 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
             db.execute(
                 "UPDATE jobs SET state = ?, available_at = ? WHERE project_id = ? AND key = ?",
                 (state, time.time() + (retry_delay_seconds or 0), job.project_id, job.key),
+            )
+
+    def queue_failure_comment(self, job: Job, reason: str) -> None:
+        with self._connect() as db:
+            db.execute(
+                """
+                UPDATE jobs SET state = 'queued', attempts = 0, available_at = ?, failure_reason = ?
+                WHERE project_id = ? AND key = ?
+                """,
+                (time.time(), reason, job.project_id, job.key),
             )
 
     def review(self, key: str) -> StoredReview | None:

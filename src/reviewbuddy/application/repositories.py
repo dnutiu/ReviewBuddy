@@ -11,6 +11,7 @@ class Job:
     iid: int
     head: str
     attempts: int
+    failure_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -22,11 +23,13 @@ class StoredReview:
 class ReviewJobRepository(Protocol):
     def enqueue(self, key: str, project_id: int, iid: int, head: str) -> bool: ...
 
-    def claim(self) -> Job | None: ...
+    def claim(self, *, max_per_project: int) -> Job | None: ...
 
     def finish(self, job: Job) -> None: ...
 
     def fail(self, job: Job, retry_delay_seconds: int | None) -> None: ...
+
+    def queue_failure_comment(self, job: Job, reason: str) -> None: ...
 
 
 class ReviewPlanRepository(Protocol):

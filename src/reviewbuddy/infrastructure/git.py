@@ -1,13 +1,18 @@
 import base64
+import fcntl
 import os
 import re
 import selectors
+import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
+from ..application.ports import ReviewFailure
 from ..config import ReviewConfig
 from ..domain.merge_requests import DiffRefs, Project
 from ..domain.reviews import FileDiff, Patch
@@ -15,7 +20,7 @@ from ..domain.reviews import FileDiff, Patch
 HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
-class GitError(RuntimeError):
+class GitError(ReviewFailure):
     pass
 
 
@@ -103,7 +108,7 @@ def _read_hunks(file: FileDiff, patch: str) -> None:
 
 class GitCheckout:
     def __init__(self, cache: Path, origin: str, gitlab_url: str, token: str, config: ReviewConfig):
-        self.cache = cache / origin
+        self.cache = cache.resolve() / origin
         self.gitlab_url = gitlab_url
         self.token = token
         self.config = config
@@ -115,25 +120,41 @@ class GitCheckout:
         path = "/".join(quote(part, safe="") for part in parts)
         return f"{self.gitlab_url}/{path}.git"
 
-    def checkout(self, project: Project, iid: int, refs: DiffRefs) -> "GitRevision":
+    @contextmanager
+    def checkout(self, project: Project, iid: int, refs: DiffRefs) -> Iterator["GitRevision"]:
         url = self._repository_url(project)
         cache = self.cache
-        cache.mkdir(parents=True, exist_ok=True)
-        path = cache / str(project.id)
-        if not path.exists():
-            with tempfile.TemporaryDirectory(dir=cache, prefix="clone-") as temp:
-                git(cache, "clone", "--no-checkout", "--no-tags", "--single-branch",
-                    "--template=", "--", url, temp, token=self.token)
-                Path(temp).rename(path)
+        project_path = cache / str(project.id)
+        worktrees = cache / "worktrees" / str(project.id)
+        worktrees.mkdir(parents=True, exist_ok=True)
+        path = worktrees / f"mr-{iid}"
+        with (worktrees / ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not project_path.exists():
+                with tempfile.TemporaryDirectory(dir=cache, prefix="clone-") as temp:
+                    git(cache, "clone", "--no-checkout", "--no-tags", "--single-branch",
+                        "--template=", "--", url, temp, token=self.token)
+                    Path(temp).rename(project_path)
 
-        ref = f"refs/reviewbuddy/mr-{iid}"
-        git(path, "fetch", "--no-tags", "--no-recurse-submodules", "--", url,
-            f"+refs/merge-requests/{iid}/head:{ref}", token=self.token)
-        if git(path, "rev-parse", "--verify", ref).decode().strip() != refs.head_sha:
-            raise GitError("The merge request ref moved")
-        git(path, "checkout", "--detach", "--force", "--no-recurse-submodules", refs.head_sha)
-        git(path, "cat-file", "-e", f"{refs.base_sha}^{{commit}}")
-        return GitRevision(path, refs, self.config)
+            ref = f"refs/reviewbuddy/mr-{iid}"
+            git(project_path, "fetch", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance", "--",
+                url, f"+refs/merge-requests/{iid}/head:{ref}", token=self.token)
+            if git(project_path, "rev-parse", "--verify", ref).decode().strip() != refs.head_sha:
+                raise GitError("The merge request ref moved")
+            git(project_path, "cat-file", "-e", f"{refs.base_sha}^{{commit}}")
+            if path.exists():
+                # The per-MR job lock makes a leftover worktree ours to reclaim.
+                shutil.rmtree(path)
+                git(project_path, "worktree", "prune", "--expire=now")
+            git(project_path, "worktree", "add", "--detach", "--no-checkout", "--force", "--",
+                str(path), refs.head_sha)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            try:
+                git(path, "checkout", "--detach", "--force", "--no-recurse-submodules", refs.head_sha)
+                yield GitRevision(path, refs, self.config)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                git(project_path, "worktree", "remove", "--force", "--", str(path))
 
 
 class GitRevision:

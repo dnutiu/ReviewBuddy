@@ -47,6 +47,8 @@ class GitLabConfig(Options):
 
 class ReviewConfig(Options):
     auto_approve: bool = False
+    max_concurrent_reviews: int = Field(default=10, ge=1, le=16)
+    max_concurrent_reviews_per_project: int = Field(default=5, ge=1, le=16)
     max_files: int = Field(default=60, gt=0, le=200)
     max_patch_bytes: int = Field(default=120_000, ge=2_000, le=500_000)
     max_tool_calls: int = Field(default=24, ge=1, le=60)

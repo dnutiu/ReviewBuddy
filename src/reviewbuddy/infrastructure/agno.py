@@ -4,12 +4,13 @@ from pathlib import Path
 from typing import Literal
 
 from agno.agent import Agent
+from agno.exceptions import ModelAuthenticationError, ModelProviderError
 from agno.models.openai import OpenAIResponses
 from agno.run.base import RunStatus
 from agno.skills import LocalSkills, Skills
 from pydantic import BaseModel
 
-from ..application.ports import SourceRevision
+from ..application.ports import ReviewFailure, SourceRevision
 from ..config import ModelConfig, Settings
 from ..domain.merge_requests import MergeRequest, Project
 from ..domain.reviews import Finding, Patch, ReviewResult, Severity, Verdict
@@ -90,9 +91,14 @@ class AgnoReviewEngine:
             "Use old_path for removed lines and new_path for added lines.\n\n"
             + json.dumps(payload, ensure_ascii=False)
         )
-        run = agent.run(request)
+        try:
+            run = agent.run(request)
+        except ModelAuthenticationError:
+            raise ReviewFailure("The model provider rejected the review credentials.") from None
+        except ModelProviderError as error:
+            raise ReviewFailure(f"The model provider failed with status {error.status_code}.") from None
         if run.status != RunStatus.completed or not isinstance(run.content, ReviewResponse):
-            raise RuntimeError("The review agent did not return a completed structured result")
+            raise ReviewFailure("The review agent did not return a completed structured result.")
         return ReviewResult(
             run.content.verdict,
             run.content.summary,

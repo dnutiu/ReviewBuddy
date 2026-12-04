@@ -1,0 +1,85 @@
+import fcntl
+import logging
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+from pydantic import SecretStr
+
+from ..application.ports import RemoteRequestError, ReviewFailure
+from ..application.repositories import Job
+from ..application.review import ReviewMergeRequest, report_review_failure
+from ..config import Settings
+from .agno import AgnoReviewEngine
+from .git import GitCheckout
+from .gitlab import GitLabGateway
+from .sqlite import SqliteProjectMemoryRepository, SqliteReviewRepository
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ReviewTask:
+    """Picklable process-pool entry point. The SQLite adapters hold paths only."""
+
+    settings: Settings
+    data_dir: Path
+    origin: str
+    plans: SqliteReviewRepository
+    memory: SqliteProjectMemoryRepository
+    gitlab_token: SecretStr
+    openai_api_key: SecretStr
+
+    def __call__(self, job: Job) -> str | None:
+        try:
+            self._run(job)
+        except ReviewFailure as error:
+            return str(error)
+        except RemoteRequestError as error:
+            return f"GitLab returned HTTP {error.status_code}."
+        except httpx.TimeoutException:
+            return "A request to GitLab timed out."
+        except httpx.RequestError:
+            return "The worker could not connect to GitLab."
+        except sqlite3.Error:
+            return "SQLite could not read or persist the review state."
+        except Exception as error:
+            logger.warning(
+                "Project %s MR !%s at %.12s hit an unexpected error (%s)",
+                job.project_id, job.iid, job.head, type(error).__name__,
+            )
+            return "The review worker encountered an unexpected error. See the ReviewBuddy logs."
+        return None
+
+    def _run(self, job: Job) -> None:
+        locks = self.data_dir / "merge-request-locks"
+        locks.mkdir(parents=True, exist_ok=True)
+        with (locks / f"{self.origin}-{job.project_id}-{job.iid}.lock").open("a") as lock:
+            try:
+                # A child can outlive a coordinator that was killed abruptly.
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ReviewFailure("Another worker is still reviewing this merge request.") from None
+            self._review_or_comment(job)
+
+    def _review_or_comment(self, job: Job) -> None:
+        config = self.settings.review
+        url = self.settings.gitlab.url
+        token = self.gitlab_token.get_secret_value()
+        gitlab = GitLabGateway(url, token)
+        try:
+            if job.failure_reason is not None:
+                report_review_failure(gitlab, self.plans, self.origin, job, job.failure_reason)
+                return
+            ReviewMergeRequest(
+                merge_requests=gitlab,
+                checkout=GitCheckout(self.data_dir / "repositories", self.origin, url, token, config),
+                engine=AgnoReviewEngine(self.settings, self.openai_api_key.get_secret_value()),
+                plans=self.plans,
+                memory=self.memory,
+                origin=self.origin,
+                auto_approve=config.auto_approve,
+            ).run(job)
+        finally:
+            gitlab.close()

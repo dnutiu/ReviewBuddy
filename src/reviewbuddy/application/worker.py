@@ -1,30 +1,80 @@
 import logging
 import threading
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, BrokenExecutor, Executor, Future, wait
 
-from .ports import RemoteRequestError
-from .repositories import ReviewJobRepository
-from .review import ReviewMergeRequest
+from .repositories import Job, ReviewJobRepository
 
 logger = logging.getLogger(__name__)
 
 
-def work(reviewer: ReviewMergeRequest, jobs: ReviewJobRepository, stop: threading.Event) -> None:
-    while not stop.is_set():
-        job = jobs.claim()
-        if not job:
-            stop.wait(1)
-            continue
-        try:
-            reviewer.run(job)
-        except Exception as error:
-            status = f" HTTP {error.status_code}" if isinstance(error, RemoteRequestError) else ""
-            delay = 5 * 2 ** (job.attempts - 1) if job.attempts < 6 else None
-            jobs.fail(job, delay)
-            logger.warning(
-                "Project %s MR !%s at %.12s attempt %s %s (%s%s)",
-                job.project_id, job.iid, job.head, job.attempts,
-                "will be retried" if delay is not None else "failed",
-                type(error).__name__, status,
-            )
-        else:
+def _complete(jobs: ReviewJobRepository, job: Job, reason: str | None) -> None:
+    if reason is None:
+        if job.failure_reason is None:
             jobs.finish(job)
+        else:
+            jobs.fail(job, None)
+        return
+
+    if job.attempts < 6:
+        jobs.fail(job, 5 * 2 ** (job.attempts - 1))
+        outcome = "will be retried"
+    elif job.failure_reason is None:
+        jobs.queue_failure_comment(job, reason)
+        outcome = "failed, comment queued"
+    else:
+        jobs.fail(job, None)
+        outcome = "failure comment could not be posted"
+    logger.warning(
+        "Project %s MR !%s at %.12s attempt %s %s. %s",
+        job.project_id, job.iid, job.head, job.attempts, outcome, reason,
+    )
+
+
+def work(
+    run_job: Callable[[Job], str | None],
+    jobs: ReviewJobRepository,
+    stop: threading.Event,
+    *,
+    make_pool: Callable[[], Executor],
+    max_workers: int,
+    max_per_project: int,
+) -> None:
+    pool = make_pool()
+    pending: dict[Future[str | None], Job] = {}
+    broken = False
+    try:
+        while pending or not stop.is_set():
+            if broken and not pending and not stop.is_set():
+                pool.shutdown(wait=True, cancel_futures=True)
+                pool = make_pool()
+                broken = False
+
+            while not stop.is_set() and not broken and len(pending) < max_workers:
+                job = jobs.claim(max_per_project=max_per_project)
+                if job is None:
+                    break
+                try:
+                    pending[pool.submit(run_job, job)] = job
+                except Exception as error:
+                    logger.warning("Could not submit a worker task (%s)", type(error).__name__)
+                    _complete(jobs, job, "The review task could not be submitted to a worker process.")
+                    broken = True
+
+            if not pending:
+                stop.wait(1)
+                continue
+            done, _ = wait(pending, timeout=1, return_when=FIRST_COMPLETED)
+            for future in done:
+                job = pending.pop(future)
+                try:
+                    reason = future.result()
+                except BrokenExecutor:
+                    broken = True
+                    reason = "A review worker process exited unexpectedly."
+                except Exception as error:
+                    logger.warning("Could not get a worker result (%s)", type(error).__name__)
+                    reason = "The review worker could not return a result."
+                _complete(jobs, job, reason)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)

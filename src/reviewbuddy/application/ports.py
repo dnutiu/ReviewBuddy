@@ -1,3 +1,4 @@
+from contextlib import AbstractContextManager
 from typing import Protocol
 
 from ..domain.merge_requests import DiffRefs, MergeRequest, Project
@@ -13,6 +14,10 @@ class RemoteRequestError(RuntimeError):
 
 class MergeRequestUnavailable(RemoteRequestError):
     """The project or merge request is unavailable to the service account."""
+
+
+class ReviewFailure(RuntimeError):
+    """A failure described by service-owned text suitable for a GitLab comment."""
 
 
 class MergeRequestGateway(Protocol):
@@ -39,7 +44,9 @@ class SourceRevision(Protocol):
 
 
 class CodeCheckout(Protocol):
-    def checkout(self, project: Project, iid: int, refs: DiffRefs) -> SourceRevision: ...
+    def checkout(
+        self, project: Project, iid: int, refs: DiffRefs
+    ) -> AbstractContextManager[SourceRevision]: ...
 
 
 class ReviewEngine(Protocol):

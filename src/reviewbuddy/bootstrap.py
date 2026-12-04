@@ -1,19 +1,19 @@
 import asyncio
 import fcntl
 import hashlib
+import multiprocessing
 import threading
 from collections.abc import AsyncIterator
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 
 from starlette.applications import Starlette
 
-from .application.review import ReviewMergeRequest
 from .application.worker import work
 from .config import Secrets, Settings
-from .infrastructure.agno import AgnoReviewEngine
-from .infrastructure.git import GitCheckout
-from .infrastructure.gitlab import GitLabGateway
+from .infrastructure.review_task import ReviewTask
 from .infrastructure.sqlite import SqliteProjectMemoryRepository, SqliteReviewRepository
 from .interfaces.web import create_web_app
 
@@ -36,19 +36,31 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
                 jobs.import_project(data_dir / f"jobs-{legacy}.sqlite3", project_id)
             memory = SqliteProjectMemoryRepository(data_dir / "memory.sqlite3")
 
-            gitlab_token = secrets.gitlab_token.get_secret_value()
-            gitlab = GitLabGateway(gitlab_url, gitlab_token)
-            reviewer = ReviewMergeRequest(
-                merge_requests=gitlab,
-                checkout=GitCheckout(data_dir / "repositories", origin, gitlab_url, gitlab_token, settings.review),
-                engine=AgnoReviewEngine(settings, secrets.openai_api_key.get_secret_value()),
+            run_job = ReviewTask(
+                settings=settings,
+                data_dir=data_dir,
+                origin=origin,
                 plans=jobs,
                 memory=memory,
-                origin=origin,
-                auto_approve=settings.review.auto_approve,
+                gitlab_token=secrets.gitlab_token,
+                openai_api_key=secrets.openai_api_key,
+            )
+            capacity = settings.review.max_concurrent_reviews
+            make_pool = partial(
+                ProcessPoolExecutor, max_workers=capacity, mp_context=multiprocessing.get_context("spawn")
             )
             stop = threading.Event()
-            worker = threading.Thread(target=work, args=(reviewer, jobs, stop), daemon=True)
+            worker = threading.Thread(
+                target=work,
+                args=(run_job, jobs, stop),
+                kwargs={
+                    "make_pool": make_pool,
+                    "max_workers": capacity,
+                    "max_per_project": settings.review.max_concurrent_reviews_per_project,
+                },
+                daemon=True,
+                name="review-coordinator",
+            )
             app.state.jobs = jobs
             app.state.worker = worker
             worker.start()
@@ -57,6 +69,5 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
             finally:
                 stop.set()
                 await asyncio.to_thread(worker.join)
-                gitlab.close()
 
     return create_web_app(secrets.gitlab_webhook_token.get_secret_value().encode(), lifespan)

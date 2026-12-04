@@ -25,6 +25,14 @@ def _safe_text(value: str, limit: int) -> str:
     return re.sub(r"([\\`*_{}\[\]()!#@|])", r"\\\1", html.escape(text, quote=False))
 
 
+def failure_note(head: str, reason: str) -> Note:
+    return Note(
+        "**ReviewBuddy · Review failed**\n\n"
+        f"Review of commit `{head[:12]}` failed after retries.\n\n"
+        f"**Reason** {_safe_text(reason, 500)}"
+    )
+
+
 def plan_publication(
     decision: ReviewDecision, refs: DiffRefs, auto_approve: bool
 ) -> PublicationPlan:

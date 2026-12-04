@@ -4,15 +4,43 @@ import logging
 
 from ..domain.merge_requests import DiffRefs, MergeRequest, Project
 from ..domain.reviews import ReviewResult, evaluate_review
-from .ports import CodeCheckout, MergeRequestGateway, MergeRequestUnavailable, ReviewEngine
-from .publication import Note, PublicationPlan, plan_publication
+from .ports import CodeCheckout, MergeRequestGateway, MergeRequestUnavailable, ReviewEngine, ReviewFailure
+from .publication import Note, PublicationPlan, failure_note, plan_publication
 from .repositories import Job, ProjectMemoryRepository, ReviewPlanRepository
 
 logger = logging.getLogger(__name__)
 
 
-class DiffPending(RuntimeError):
+class DiffPending(ReviewFailure):
     pass
+
+
+def _review_scope(origin: str, project: Project, mr: MergeRequest, refs: DiffRefs) -> tuple[str, str]:
+    namespace = f"gitlab_{origin}_namespace_{project.namespace_id}"
+    version = (namespace, project.id, mr.iid, mr.target_branch, refs.base_sha, refs.start_sha, refs.head_sha)
+    return namespace, hashlib.sha256(json.dumps(version).encode()).hexdigest()
+
+
+def report_review_failure(
+    merge_requests: MergeRequestGateway, plans: ReviewPlanRepository, origin: str, job: Job, reason: str
+) -> None:
+    marker = hashlib.sha256(f"failure:{job.project_id}:{job.iid}:{job.head}".encode()).hexdigest() + ":0"
+    try:
+        mr = merge_requests.merge_request(job.project_id, job.iid)
+        if not mr.reviewable or mr.sha != job.head:
+            return
+        if mr.diff_refs:
+            project = merge_requests.project(job.project_id)
+            _, key = _review_scope(origin, project, mr, mr.diff_refs)
+            if (stored := plans.review(key)) and stored.completed:
+                return
+        if marker in merge_requests.published_markers(job.project_id, job.iid):
+            return
+        current = merge_requests.merge_request(job.project_id, job.iid)
+        if current.reviewable and current.sha == job.head:
+            merge_requests.publish(job.project_id, job.iid, failure_note(job.head, reason), marker)
+    except MergeRequestUnavailable:
+        logger.info("Project %s MR !%s is unavailable for a failure comment", job.project_id, job.iid)
 
 
 class ReviewMergeRequest:
@@ -49,9 +77,7 @@ class ReviewMergeRequest:
         if refs is None or refs.head_sha != job.head or mr.sha != job.head:
             raise DiffPending("GitLab has not returned the expected revision")
 
-        namespace = f"gitlab_{self.origin}_namespace_{project.namespace_id}"
-        version = (namespace, project.id, job.iid, mr.target_branch, refs.base_sha, refs.start_sha, refs.head_sha)
-        key = hashlib.sha256(json.dumps(version).encode()).hexdigest()
+        namespace, key = _review_scope(self.origin, project, mr, refs)
         stored = self.plans.review(key)
         if stored and stored.completed:
             return
@@ -74,13 +100,13 @@ class ReviewMergeRequest:
         logger.info("Reviewed project %s MR !%s at %.12s (%s)", job.project_id, job.iid, job.head, plan.verdict)
 
     def _plan(self, project: Project, mr: MergeRequest, refs: DiffRefs, namespace: str) -> PublicationPlan:
-        source = self.checkout.checkout(project, mr.iid, refs)
-        patch = source.patch()
-        if any(file.patch for file in patch.files):
-            history = self.memory.recall(namespace, project.id)
-            result = self.engine.review(project, mr, source, patch, history)
-        else:
-            result = ReviewResult("incomplete", "", [])
+        with self.checkout.checkout(project, mr.iid, refs) as source:
+            patch = source.patch()
+            if any(file.patch for file in patch.files):
+                history = self.memory.recall(namespace, project.id)
+                result = self.engine.review(project, mr, source, patch, history)
+            else:
+                result = ReviewResult("incomplete", "", [])
         return plan_publication(evaluate_review(result, patch, refs), refs, self.auto_approve)
 
     def _current(self, job: Job, refs: DiffRefs, target_branch: str) -> MergeRequest | None:

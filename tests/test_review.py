@@ -1,7 +1,7 @@
 import json
 import sqlite3
 import unittest
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,7 +12,7 @@ from starlette.testclient import TestClient
 from reviewbuddy.application.ports import CodeCheckout, MergeRequestGateway, MergeRequestUnavailable, ReviewEngine
 from reviewbuddy.application.publication import Note, PublicationPlan
 from reviewbuddy.application.repositories import Job, StoredReview
-from reviewbuddy.application.review import ReviewMergeRequest
+from reviewbuddy.application.review import ReviewMergeRequest, report_review_failure
 from reviewbuddy.bootstrap import create_app
 from reviewbuddy.config import Secrets, Settings
 from reviewbuddy.domain.merge_requests import DiffRefs, MergeRequest, Project
@@ -52,7 +52,9 @@ class ReviewTest(unittest.TestCase):
             "old.conf", "new.conf", "@@ -5,1 +7,1 @@\n-old_value\n+new_value\n", {7}, {5},
         )
         self.checkout = Mock(spec=CodeCheckout)
-        self.checkout.checkout.return_value.patch.return_value = Patch(files=[file])
+        self.source = Mock()
+        self.source.patch.return_value = Patch(files=[file])
+        self.checkout.checkout.side_effect = lambda *args: nullcontext(self.source)
         self.engine = Mock(spec=ReviewEngine)
         self.reviewer = ReviewMergeRequest(
             merge_requests=self.gitlab,
@@ -76,7 +78,7 @@ class ReviewTest(unittest.TestCase):
 
     def test_incomplete_diff_never_approves(self):
         self.clean_result()
-        self.checkout.checkout.return_value.patch.return_value.limitations.append("Patch limit reached.")
+        self.source.patch.return_value.limitations.append("Patch limit reached.")
         self.reviewer.run(self.job)
         self.gitlab.approve.assert_not_called()
         self.assertIn("Review incomplete", self.gitlab.publish.call_args.args[2].body)
@@ -139,6 +141,29 @@ class ReviewTest(unittest.TestCase):
         self.engine.review.assert_not_called()
         self.gitlab.publish.assert_not_called()
 
+    def test_failure_comment_includes_reason_and_is_reused_on_retry(self):
+        report_review_failure(self.gitlab, self.jobs, "test", self.job, "Git fetch failed.")
+        project, iid, note, marker = self.gitlab.publish.call_args.args
+        self.assertEqual((project, iid), (self.job.project_id, self.job.iid))
+        self.assertIn(self.job.head[:12], note.body)
+        self.assertIn("Git fetch failed.", note.body)
+
+        self.gitlab.published_markers.return_value = {marker}
+        report_review_failure(self.gitlab, self.jobs, "test", self.job, "Git fetch failed.")
+        self.gitlab.publish.assert_called_once()
+
+    def test_failure_comment_is_skipped_for_superseded_head_or_completed_review(self):
+        self.gitlab.merge_request.return_value = replace(self.mr, sha="3" * 40)
+        report_review_failure(self.gitlab, self.jobs, "test", self.job, "Git fetch failed.")
+        self.gitlab.publish.assert_not_called()
+
+        self.gitlab.merge_request.return_value = self.mr
+        self.clean_result()
+        self.reviewer.run(self.job)
+        self.gitlab.publish.reset_mock()
+        report_review_failure(self.gitlab, self.jobs, "test", self.job, "Git fetch failed.")
+        self.gitlab.publish.assert_not_called()
+
     def test_webhook_keys_are_deduplicated_within_each_target_project(self):
         app = create_app(self.settings, self.secrets, self.path)
         headers = {
@@ -146,7 +171,7 @@ class ReviewTest(unittest.TestCase):
             "X-Gitlab-Token": "test-hook",
             "Idempotency-Key": "same-event-key",
         }
-        with patch("reviewbuddy.bootstrap.work", side_effect=lambda reviewer, jobs, stop: stop.wait()):
+        with patch("reviewbuddy.bootstrap.work", side_effect=lambda task, jobs, stop, **kwargs: stop.wait()):
             with TestClient(app) as client:
                 for project_id in (42, 84):
                     payload = {
@@ -160,9 +185,9 @@ class ReviewTest(unittest.TestCase):
                     duplicate = client.post("/webhooks/gitlab", json=payload, headers=headers)
                     self.assertEqual(accepted.status_code, 202)
                     self.assertEqual(duplicate.json()["status"], "duplicate")
-                queued = [app.state.jobs.claim(), app.state.jobs.claim()]
+                queued = [app.state.jobs.claim(max_per_project=1), app.state.jobs.claim(max_per_project=1)]
                 self.assertEqual([job.project_id for job in queued], [42, 84])
-                self.assertIsNone(app.state.jobs.claim())
+                self.assertIsNone(app.state.jobs.claim(max_per_project=1))
 
     def test_legacy_queue_recovers_running_jobs_and_publication_plans(self):
         legacy_path = self.path / "legacy.sqlite3"
@@ -183,7 +208,7 @@ class ReviewTest(unittest.TestCase):
             db.execute("INSERT INTO reviews VALUES ('finished', ?, 1)", (json.dumps(data),))
 
         self.jobs.import_project(legacy_path, 42)
-        job = self.jobs.claim()
+        job = self.jobs.claim(max_per_project=1)
         self.assertEqual(job, Job("legacy-hook", 42, 3, self.job.head, 2))
         plan = PublicationPlan(
             [Note("Finding", DiffPosition(self.refs, "old.conf", "new.conf", "old", 5))],
@@ -193,4 +218,4 @@ class ReviewTest(unittest.TestCase):
         self.jobs.finish(job)
 
         self.jobs.import_project(legacy_path, 42)
-        self.assertIsNone(self.jobs.claim())
+        self.assertIsNone(self.jobs.claim(max_per_project=1))

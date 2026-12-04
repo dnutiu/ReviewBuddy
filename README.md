@@ -75,8 +75,8 @@ kubectl apply -f deploy/kubernetes.yaml
 
 The example mounts a persistent volume claim at `/data`. Expose the Service to
 GitLab through your HTTPS Ingress or internal routing. Use one replica per data
-directory so the worker and repository checkout remain exclusive. Restart the
-deployment after updating the ConfigMap or Secret.
+directory. The replica owns the SQLite queue and runs its own process pool.
+Restart the deployment after updating the ConfigMap or Secret.
 
 ## Review lifecycle and memory
 
@@ -84,8 +84,14 @@ deployment after updating the ConfigMap or Secret.
   draft-state changes. The worker checks access to the target project and MR
   using the PAT. It skips inaccessible, closed, and draft MRs, then fetches
   `refs/merge-requests/<iid>/head` from the target project and checks out the
-  exact SHA in that project's persistent clone. GitLab fork refs work through
-  the target project's webhook and repository.
+  exact SHA in a detached worktree backed by the project's persistent clone.
+  GitLab fork refs work through the target project's webhook and repository.
+- One coordinator claims jobs and polls a `ProcessPoolExecutor`.
+  `review.max_concurrent_reviews` limits the whole pool (default 10), and
+  `review.max_concurrent_reviews_per_project` caps each project's share
+  (default 5). Distinct MRs in the same project use separate worktrees, and
+  jobs for a single MR run in sequence. The global and project limits both
+  apply when claiming jobs.
 - The default prompt prioritizes actionable regressions, with Agno skills for
   correctness, defensive security, and compatibility. ReviewBuddy sends diff
   and relevant source text to the configured OpenAI model. Its code tools read
@@ -94,7 +100,11 @@ deployment after updating the ConfigMap or Secret.
   publishing. If GitLab rejects an inline position, it publishes a regular note
   with the file and line. SQLite persists the queue and publication plan.
   Published notes have hidden markers so a retry can resume a partial review.
-  Failed jobs can be retried by redelivering their webhook in GitLab.
+- Failed reviews use exponential backoff for up to six attempts. After the last
+  attempt, ReviewBuddy queues a GitLab comment with the commit and a sanitized
+  reason. The comment can be retried independently and is skipped if the MR or
+  revision is superseded or its review has since completed. Redeliver a failed
+  webhook in GitLab to retry the review.
 - `memory.sqlite3` stores Agno project entities using the GitLab instance,
   numeric namespace ID, and numeric project ID. The agent receives recent
   published review outcomes as historical context. The store records review
@@ -111,8 +121,9 @@ deployment after updating the ConfigMap or Secret.
 - `infrastructure/` implements those interfaces. `SqliteReviewRepository`
   persists jobs and publication plans, `SqliteProjectMemoryRepository`
   persists project memory, and `GitCheckout` handles source code clones.
+  `ReviewTask` builds the service connections inside each child process.
 - `interfaces/` receives webhook traffic. `bootstrap.py` wires the concrete
-  adapters to the application and starts the worker.
+  adapters to the application and starts the coordinator.
 
 Run the local review regression tests with `uv run --locked python -m unittest
 discover -s tests`.
