@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/reviewbuddy-logo.png" alt="ReviewBuddy logo" width="180" height="180">
+  <img src="docs/assets/reviewbuddy-logo.png" alt="ReviewBuddy logo" width="192" height="192">
 </p>
 
 <h1 align="center">ReviewBuddy</h1>
