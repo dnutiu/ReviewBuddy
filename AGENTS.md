@@ -1,0 +1,31 @@
+# Repository Guidelines
+
+## Project Structure & Module Organization
+
+ReviewBuddy is a Python 3.15 service. Under `src/reviewbuddy/`, `domain/` holds review rules and revision models, `application/` runs the workflow through interfaces, and `infrastructure/` implements Git, GitLab, SQLite, and Agno adapters. `interfaces/` serves HTTP endpoints and `bootstrap.py` wires the service together. Keep dependencies pointing toward the domain.
+
+Tests live in `tests/`. Review prompts and skills live in `configuration.yaml` and `src/reviewbuddy/skills/`. The Docker quickstart is in `docs/`, and Kubernetes manifests are in `deploy/`.
+
+## Build, Test, and Development Commands
+
+- `uv sync --locked` installs the locked dependencies.
+- `uv run --locked python -m unittest discover -s tests` runs the test suite.
+- `REVIEWBUDDY_CONFIG=configuration.yaml uv run --locked reviewbuddy` starts the service locally. Export the required credentials first.
+- `docker compose up --build` builds and runs the default polling deployment using `.env`. Follow `docs/user-guide.md` for a test run.
+- `uv build` creates the source distribution and wheel.
+
+## Coding Style & Naming Conventions
+
+Use four spaces for indentation, `snake_case` for functions and modules, and `PascalCase` for classes. Follow existing patterns for type hints and short docstrings. Keep SQLite queries in the SQLite adapter and repository checkout logic in the Git adapter. Run `git diff --check` before submitting changes.
+
+## Testing Guidelines
+
+Use `unittest` with `test_*.py` files and `test_*` methods. Use temporary databases and simulated GitLab or OpenAI responses so tests run without live credentials. Add focused regression cases for changed behavior, especially around retries, revision deduplication, or concurrent jobs.
+
+## Commit & Pull Request Guidelines
+
+Use short imperative commit subjects, such as `Refactor ReviewBuddy into onion architecture`. In pull requests, describe the change, list the verification commands you ran, and link related issues when available. Call out changes to configuration or persisted data when they affect upgrades.
+
+## Configuration & Secrets
+
+Keep real tokens in the ignored `.env` file and use `.env.example` to document variables. Polling is the default and serves health checks on loopback. Webhook deployments explicitly enable `gitlab.mode: webhook` and use `compose.webhook.yaml` to publish a port.

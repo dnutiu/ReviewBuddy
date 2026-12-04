@@ -1,11 +1,13 @@
-# ReviewBuddy
+<p align="center">
+  <img src="docs/assets/reviewbuddy-logo.png" alt="ReviewBuddy logo" width="180" height="180">
+</p>
 
-ReviewBuddy is a self-hosted Agno agent that reviews merge requests across
-projects the service account can access on one GitLab instance. It uses OpenAI
-Responses to review the exact merge request diff, reads related source files
-at the base or head commit, and reports actionable
-findings as GitLab threads. It posts a summary and can optionally approve a
-fully reviewed revision with zero findings.
+<h1 align="center">ReviewBuddy</h1>
+
+ReviewBuddy is a self-hosted GitLab merge request reviewer powered by Agno and
+OpenAI. It checks the exact diff, reads related source files, and posts
+actionable findings as inline GitLab threads. Each review includes a summary,
+and clean reviews can optionally be approved.
 
 [Test ReviewBuddy with Docker Compose](docs/user-guide.md) using the default
 `configuration.yaml` and your credentials in `.env`.
