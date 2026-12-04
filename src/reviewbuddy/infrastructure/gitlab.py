@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Iterator
+from datetime import datetime
 from typing import Annotated, Any
 
 import httpx
@@ -173,6 +174,18 @@ class GitLabGateway:
             if error.status_code in {403, 404}:
                 raise MergeRequestUnavailable(error.status_code) from error
             raise
+
+    def has_recent_merge_request(self, project_id: int, since: datetime) -> bool:
+        """Check whether GitLab has a merge request created at or after the cutoff."""
+        response = self.client.get(
+            f"projects/{project_id}/merge_requests",
+            params={"scope": "all", "state": "all", "created_after": since.isoformat(), "per_page": 1},
+        )
+        self._check_status(response)
+        entries = response.json()
+        if not isinstance(entries, list):
+            raise ValueError("Invalid GitLab merge request listing")
+        return bool(entries)
 
     def published_markers(self, project_id: int, iid: int) -> set[str]:
         """Find the saved markers in comments posted by the service account."""

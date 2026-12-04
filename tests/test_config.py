@@ -42,3 +42,12 @@ class SettingsTest(unittest.TestCase):
 
         self.assertEqual(settings.gitlab.url, self.defaults.gitlab.url)
         self.assertEqual(settings.model.id, "alternate-model")
+
+    def test_repository_retention_can_be_overridden(self) -> None:
+        """Read the default retention and allow overriding it in the environment."""
+        self.assertEqual(self.defaults.review.repository_retention_days, 30)
+        with patch.dict(os.environ, {
+            "REVIEWBUDDY_CONFIG": str(self.path),
+            "REVIEW__REPOSITORY_RETENTION_DAYS": "45",
+        }, clear=True):
+            self.assertEqual(Settings().review.repository_retention_days, 45)

@@ -14,7 +14,7 @@ from ..application.repositories import Job
 from ..application.review import ReviewMergeRequest, report_review_failure
 from ..config import Settings
 from .agno import AgnoReviewEngine
-from .git import GitCheckout
+from .git import GitCheckout, merge_request_lock_path
 from .gitlab import GitLabGateway
 from .sqlite import SqliteProjectMemoryRepository, SqliteReviewRepository
 
@@ -58,9 +58,9 @@ class ReviewTask:
 
     def _run(self, job: Job) -> None:
         """Take the merge request lock before processing the job."""
-        locks = self.data_dir / "merge-request-locks"
-        locks.mkdir(parents=True, exist_ok=True)
-        with (locks / f"{self.origin}-{job.project_id}-{job.iid}.lock").open("a") as lock:
+        lock_path = merge_request_lock_path(self.data_dir, self.origin, job.project_id, job.iid)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a") as lock:
             try:
                 # A child can outlive a coordinator that was killed abruptly.
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

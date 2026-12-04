@@ -8,15 +8,18 @@ import threading
 from collections.abc import AsyncIterator
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import asynccontextmanager
+from datetime import UTC
 from functools import partial
 from pathlib import Path
 
+from apscheduler.schedulers.background import BackgroundScheduler
 from starlette.applications import Starlette
 
 from .application.polling import poll
 from .application.worker import work
 from .config import Secrets, Settings
 from .infrastructure.gitlab import GitLabGateway
+from .infrastructure.repository_cleanup import prune_cached_repositories
 from .infrastructure.review_task import ReviewTask
 from .infrastructure.sqlite import SqliteProjectMemoryRepository, SqliteReviewRepository
 from .interfaces.web import create_web_app
@@ -32,7 +35,7 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
 
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
-        """Run the coordinator and optional poller under the data directory lock."""
+        """Run the coordinator, scheduler, and optional poller under the data directory lock."""
         data_dir.mkdir(parents=True, exist_ok=True)
         with (data_dir / "worker.lock").open("a") as lock:
             try:
@@ -77,31 +80,41 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
             app.state.worker = worker
             app.state.poller = None
             threads = [worker]
-            gitlab = None
-            if settings.gitlab.mode == "polling":
-                gitlab = GitLabGateway(gitlab_url, secrets.gitlab_token.get_secret_value())
-                poller = threading.Thread(
-                    target=poll,
-                    args=(gitlab, jobs, stop),
-                    kwargs={
-                        "interval_seconds": settings.gitlab.poll_interval_seconds,
-                        "project_ids": settings.gitlab.poll_project_ids,
-                    },
-                    daemon=True,
-                    name="gitlab-poller",
-                )
-                app.state.poller = poller
-                threads.append(poller)
+            gitlab = GitLabGateway(gitlab_url, secrets.gitlab_token.get_secret_value())
+            scheduler = BackgroundScheduler(timezone=UTC)
             try:
+                scheduler.add_job(
+                    prune_cached_repositories,
+                    "cron",
+                    hour=3,
+                    minute=0,
+                    args=(data_dir, origin, gitlab, settings.review.repository_retention_days, stop),
+                    id="repository-cleanup",
+                )
+                if settings.gitlab.mode == "polling":
+                    poller = threading.Thread(
+                        target=poll,
+                        args=(gitlab, jobs, stop),
+                        kwargs={
+                            "interval_seconds": settings.gitlab.poll_interval_seconds,
+                            "project_ids": settings.gitlab.poll_project_ids,
+                        },
+                        daemon=True,
+                        name="gitlab-poller",
+                    )
+                    app.state.poller = poller
+                    threads.append(poller)
                 for thread in threads:
                     thread.start()
+                scheduler.start()
                 yield
             finally:
                 stop.set()
                 try:
+                    if scheduler.running:
+                        await asyncio.to_thread(scheduler.shutdown)
                     await asyncio.gather(*(asyncio.to_thread(thread.join) for thread in threads if thread.ident))
                 finally:
-                    if gitlab is not None:
-                        gitlab.close()
+                    gitlab.close()
 
     return create_web_app(webhook_token, lifespan)

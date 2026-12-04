@@ -126,6 +126,12 @@ Restart the deployment after updating the ConfigMap or Secret.
   (default 5). Distinct MRs in the same project use separate worktrees, and
   jobs for a single MR run in sequence. The global and project limits both
   apply when claiming jobs.
+- APScheduler checks the local Git cache daily at 03:00 UTC in polling and
+  webhook mode. It removes clones for projects without a new GitLab merge
+  request in the last 30 days and skips active checkouts. Set
+  `review.repository_retention_days` in YAML or
+  `REVIEW__REPOSITORY_RETENTION_DAYS` in the service environment to change
+  the retention period.
 - The default prompt prioritizes actionable regressions, with Agno skills for
   correctness, defensive security, and compatibility. ReviewBuddy sends diff
   and relevant source text to the configured OpenAI model. Its code tools read

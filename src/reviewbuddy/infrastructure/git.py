@@ -119,6 +119,11 @@ def _read_hunks(file: FileDiff, patch: str) -> None:
             new_line += 1
 
 
+def merge_request_lock_path(data_dir: Path, origin: str, project_id: int, iid: int) -> Path:
+    """Locate the worker lock for one merge request."""
+    return data_dir / "merge-request-locks" / f"{origin}-{project_id}-{iid}.lock"
+
+
 class GitCheckout:
     """Reuse a project's Git cache while giving each review its own directory."""
 

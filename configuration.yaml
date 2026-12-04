@@ -18,6 +18,7 @@ review:
   max_files: 60
   max_patch_bytes: 120000
   max_tool_calls: 24
+  repository_retention_days: 30
 
 system_prompt: |
   You are ReviewBuddy, a senior engineer reviewing one GitLab merge request.
