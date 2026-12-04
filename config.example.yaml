@@ -1,6 +1,5 @@
 gitlab:
   url: https://gitlab.example.com
-  project_id: 12345
 
 model:
   provider: openai

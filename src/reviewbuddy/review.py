@@ -5,6 +5,7 @@ import logging
 import re
 from pathlib import Path
 
+import httpx
 from pydantic import BaseModel
 
 from .agent import Finding, ReviewResult, review_code
@@ -121,8 +122,8 @@ class Reviewer:
     def close(self) -> None:
         self.gitlab.client.close()
 
-    def _current(self, iid: int, refs: DiffRefs, target_branch: str) -> MergeRequest | None:
-        current = self.gitlab.merge_request(iid)
+    def _current(self, job: Job, refs: DiffRefs, target_branch: str) -> MergeRequest | None:
+        current = self.gitlab.merge_request(job.project_id, job.iid)
         if (
             current.state == "opened"
             and not current.draft
@@ -135,14 +136,21 @@ class Reviewer:
         return None
 
     def run(self, job: Job) -> None:
-        mr = self.gitlab.merge_request(job.iid)
-        if mr.state != "opened" or mr.draft or mr.work_in_progress:
+        try:
+            mr = self.gitlab.merge_request(job.project_id, job.iid)
+            if mr.state != "opened" or mr.draft or mr.work_in_progress:
+                return
+            project = self.gitlab.project(job.project_id)
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code not in {403, 404}:
+                raise
+            logger.info("Project %s MR !%s is unavailable to the service account", job.project_id, job.iid)
             return
+
         refs = mr.diff_refs
         if refs is None or refs.head_sha != job.head or mr.sha != job.head:
             raise DiffPending("GitLab has not returned the expected revision")
 
-        project = self.gitlab.project()
         namespace = f"gitlab_{self.origin}_namespace_{project.namespace_id}"
         version = (namespace, project.id, job.iid, mr.target_branch, refs.base_sha, refs.start_sha, refs.head_sha)
         key = hashlib.sha256(json.dumps(version).encode()).hexdigest()
@@ -169,32 +177,34 @@ class Reviewer:
             plan = make_plan(result, patch, refs, self.settings.review.auto_approve)
             self.jobs.save_review(key, plan.model_dump_json())
 
-        published = self.gitlab.published_markers(job.iid)
+        published = self.gitlab.published_markers(job.project_id, job.iid)
         for index, note in enumerate(plan.findings, 1):
             marker = f"{key}:{index}"
             if marker in published:
                 continue
-            if not self._current(job.iid, refs, mr.target_branch):
+            if not self._current(job, refs, mr.target_branch):
                 return
-            self.gitlab.publish(job.iid, f"{note.body}\n\n<!-- reviewbuddy:{marker} -->", note.position)
+            self.gitlab.publish(
+                job.project_id, job.iid, f"{note.body}\n\n<!-- reviewbuddy:{marker} -->", note.position
+            )
 
         marker = f"{key}:0"
         if marker not in published:
-            current = self._current(job.iid, refs, mr.target_branch)
+            current = self._current(job, refs, mr.target_branch)
             if not current:
                 return
             summary = plan.summary
             if plan.approve and self.settings.review.auto_approve:
                 if current.detailed_merge_status in {"checking", "approvals_syncing", "preparing"}:
                     raise DiffPending("GitLab is still preparing the revision for approval")
-                approved = self.gitlab.approve(job.iid, refs.head_sha)
-                if not self._current(job.iid, refs, mr.target_branch):
+                approved = self.gitlab.approve(job.project_id, job.iid, refs.head_sha)
+                if not self._current(job, refs, mr.target_branch):
                     return
                 summary += (
                     "\n\nApproved by ReviewBuddy."
                     if approved else "\n\nGitLab declined the approval. A human can review the approval rules."
                 )
-            self.gitlab.publish(job.iid, f"{summary}\n\n<!-- reviewbuddy:{marker} -->")
+            self.gitlab.publish(job.project_id, job.iid, f"{summary}\n\n<!-- reviewbuddy:{marker} -->")
 
         self.memory.record(
             namespace, project.id, project.path_with_namespace,
@@ -202,4 +212,4 @@ class Reviewer:
             f"{plan.verdict}, {len(plan.findings)} published findings.",
         )
         self.jobs.complete_review(key)
-        logger.info("Reviewed MR !%s at %.12s (%s)", job.iid, job.head, plan.verdict)
+        logger.info("Reviewed project %s MR !%s at %.12s (%s)", job.project_id, job.iid, job.head, plan.verdict)

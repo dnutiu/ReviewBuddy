@@ -73,7 +73,6 @@ class MergeRequestHook(BaseModel):
 class GitLab:
     def __init__(self, config: GitLabConfig, token: str):
         self.config = config
-        self.project_path = f"projects/{config.project_id}"
         self.client = httpx.Client(
             base_url=f"{config.url}/api/v4/",
             headers={"PRIVATE-TOKEN": token},
@@ -87,12 +86,13 @@ class GitLab:
         response.raise_for_status()
         return response.json()
 
-    def _mr_path(self, iid: int) -> str:
-        return f"{self.project_path}/merge_requests/{iid}"
+    @staticmethod
+    def _mr_path(project_id: int, iid: int) -> str:
+        return f"projects/{project_id}/merge_requests/{iid}"
 
-    def project(self) -> Project:
-        project = Project.model_validate(self._get(self.project_path))
-        if project.id != self.config.project_id:
+    def project(self, project_id: int) -> Project:
+        project = Project.model_validate(self._get(f"projects/{project_id}"))
+        if project.id != project_id:
             raise ValueError("GitLab returned an unexpected project")
         return project
 
@@ -103,17 +103,18 @@ class GitLab:
         path = "/".join(quote(part, safe="") for part in parts)
         return f"{self.config.url}/{path}.git"
 
-    def merge_request(self, iid: int) -> MergeRequest:
-        mr = MergeRequest.model_validate(self._get(self._mr_path(iid)))
-        if mr.iid != iid or mr.target_project_id != self.config.project_id:
+    def merge_request(self, project_id: int, iid: int) -> MergeRequest:
+        mr = MergeRequest.model_validate(self._get(self._mr_path(project_id, iid)))
+        if mr.iid != iid or mr.target_project_id != project_id:
             raise ValueError("GitLab returned an unexpected merge request")
         return mr
 
-    def _discussions(self, iid: int) -> Iterator[dict[str, Any]]:
+    def _discussions(self, project_id: int, iid: int) -> Iterator[dict[str, Any]]:
         page = "1"
         while page:
             response = self.client.get(
-                f"{self._mr_path(iid)}/discussions", params={"per_page": 100, "page": page}
+                f"{self._mr_path(project_id, iid)}/discussions",
+                params={"per_page": 100, "page": page},
             )
             response.raise_for_status()
             discussions = response.json()
@@ -126,19 +127,21 @@ class GitLab:
                 raise ValueError("Invalid GitLab pagination response")
             page = next_page
 
-    def published_markers(self, iid: int) -> set[str]:
+    def published_markers(self, project_id: int, iid: int) -> set[str]:
         if self.user_id is None:
             self.user_id = int(self._get("user")["id"])
         return {
             match.group(1)
-            for discussion in self._discussions(iid)
+            for discussion in self._discussions(project_id, iid)
             for note in discussion["notes"]
             if note["author"]["id"] == self.user_id
             for match in MARKER.finditer(note["body"])
         }
 
-    def publish(self, iid: int, body: str, position: dict[str, str | int] | None = None) -> None:
-        path = self._mr_path(iid)
+    def publish(
+        self, project_id: int, iid: int, body: str, position: dict[str, str | int] | None = None
+    ) -> None:
+        path = self._mr_path(project_id, iid)
         if position:
             response = self.client.post(f"{path}/discussions", json={"body": body, "position": position})
             if response.status_code not in {400, 422}:
@@ -148,8 +151,8 @@ class GitLab:
             body += "\n\nGitLab could not attach this finding to the diff."
         self.client.post(f"{path}/notes", json={"body": body}).raise_for_status()
 
-    def approve(self, iid: int, head: str) -> bool:
-        response = self.client.post(f"{self._mr_path(iid)}/approve", json={"sha": head})
+    def approve(self, project_id: int, iid: int, head: str) -> bool:
+        response = self.client.post(f"{self._mr_path(project_id, iid)}/approve", json={"sha": head})
         if response.status_code in {400, 401, 403, 404, 405, 409, 422}:
             return False
         response.raise_for_status()

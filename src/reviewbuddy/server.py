@@ -36,8 +36,8 @@ def work(reviewer: Reviewer, jobs: Jobs, stop: threading.Event) -> None:
             code = f" HTTP {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else ""
             retrying = jobs.retry(job)
             logger.warning(
-                "MR !%s at %.12s attempt %s %s (%s%s)",
-                job.iid, job.head, job.attempts,
+                "Project %s MR !%s at %.12s attempt %s %s (%s%s)",
+                job.project_id, job.iid, job.head, job.attempts,
                 "will be retried" if retrying else "failed",
                 type(error).__name__, code,
             )
@@ -56,10 +56,11 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise RuntimeError("ReviewBuddy already has a worker using this data directory") from None
-            project = hashlib.sha256(
-                f"{settings.gitlab.url}/{settings.gitlab.project_id}".encode()
-            ).hexdigest()[:20]
-            jobs = Jobs(data_dir / f"jobs-{project}.sqlite3")
+            origin = hashlib.sha256(settings.gitlab.url.encode()).hexdigest()[:20]
+            jobs = Jobs(data_dir / f"jobs-{origin}.sqlite3")
+            if project_id := settings.gitlab.legacy_project_id:
+                legacy = hashlib.sha256(f"{settings.gitlab.url}/{project_id}".encode()).hexdigest()[:20]
+                jobs.import_project(data_dir / f"jobs-{legacy}.sqlite3", project_id)
             reviewer = Reviewer(settings, secrets, data_dir, jobs)
             stop = threading.Event()
             worker = threading.Thread(target=work, args=(reviewer, jobs, stop), daemon=True)
@@ -94,11 +95,7 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
         except ValidationError:
             return JSONResponse({"detail": "Invalid merge request event"}, status_code=400)
         attrs = event.object_attributes
-        if (
-            event.object_kind != "merge_request"
-            or attrs.target_project_id != settings.gitlab.project_id
-            or not event.should_review()
-        ):
+        if event.object_kind != "merge_request" or not event.should_review():
             return JSONResponse({"status": "ignored"})
         try:
             head = commit_adapter.validate_python(attrs.last_commit.get("id"))
@@ -108,7 +105,9 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
         # deduplicated by payload, and review plans also deduplicate diff versions.
         delivery = request.headers.get("Idempotency-Key")
         key = hashlib.sha256(delivery.encode() if delivery else payload).hexdigest()
-        added = await run_in_threadpool(request.app.state.jobs.enqueue, key, attrs.iid, head)
+        added = await run_in_threadpool(
+            request.app.state.jobs.enqueue, key, attrs.target_project_id, attrs.iid, head
+        )
         return JSONResponse(
             {"status": "queued" if added else "duplicate"},
             status_code=202 if added else 200,

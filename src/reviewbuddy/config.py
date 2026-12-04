@@ -25,7 +25,7 @@ class ModelConfig(Options):
 
 class GitLabConfig(Options):
     url: str
-    project_id: int = Field(gt=0)
+    legacy_project_id: int | None = Field(default=None, gt=0, validation_alias="project_id")
 
     @field_validator("url")
     @classmethod

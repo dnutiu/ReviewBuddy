@@ -1,32 +1,39 @@
 # ReviewBuddy
 
-ReviewBuddy is a self-hosted Agno agent that reviews one GitLab project per
-deployment. It uses OpenAI Responses to review the exact merge request diff,
-reads related source files at the base or head commit, and reports actionable
+ReviewBuddy is a self-hosted Agno agent that reviews merge requests across
+projects the service account can access on one GitLab instance. It uses OpenAI
+Responses to review the exact merge request diff, reads related source files
+at the base or head commit, and reports actionable
 findings as GitLab threads. It posts a summary and can optionally approve a
 fully reviewed revision with zero findings.
 
 ## Configure GitLab and the reviewer
 
 1. Copy `config.example.yaml` to `config.yaml`. Set `gitlab.url` to the canonical
-   HTTPS URL of your GitLab instance and `gitlab.project_id` to the numeric
-   ID of the target project. The file also defines the model, system prompt,
-   review instructions, and review limits. Restart the service after editing it.
-2. Create a dedicated GitLab service account, add it to the target project with
-   the Developer role, and create its personal access token with the `api` scope.
-   The service uses this PAT for Git over HTTPS and the GitLab API. Approval
-   eligibility follows the project's GitLab rules. On installations without
-   service accounts, use a dedicated bot user with the same project access.
+   HTTPS URL of your GitLab instance. Each webhook identifies its target
+   project. The file also defines the model, system prompt, review instructions,
+   and review limits. Restart the service after editing it.
+2. Create a dedicated GitLab service account and a personal access token with
+   the `api` scope. Add the account to the projects or groups it should review
+   with the Developer role. The service uses this PAT for Git over HTTPS and the
+   GitLab API. Approval eligibility follows each project's GitLab rules.
+   On installations without service accounts, use a dedicated bot user with the
+   same project access.
    [GitLab service accounts](https://docs.gitlab.com/user/profile/service_accounts/)
 3. Inject `GITLAB_TOKEN`, `GITLAB_WEBHOOK_TOKEN`, and `OPENAI_API_KEY` as environment
    variables. Use a separate random value for the webhook token. Docker Compose
    accepts them from the shell or an ignored `.env` file. The YAML contains only
    non-secret settings and is loaded through Pydantic Settings.
-4. Start the server and make it reachable from GitLab over HTTPS. In the project,
-   create a webhook for **Merge request events** pointing to
-   `https://<reviewbuddy-host>/webhooks/gitlab`. Set its **Secret token** to the
-   same value as `GITLAB_WEBHOOK_TOKEN`. Use `GET /healthz` for the worker probe.
-   [GitLab webhook events](https://docs.gitlab.com/user/project/integrations/webhook_events/#merge-request-events)
+4. Start the server and make it reachable from GitLab over HTTPS. Create a
+   webhook for **Merge request events** in each project, or use a group webhook
+   to cover projects in the group and its subgroups where your GitLab tier supports it.
+   Point each webhook at `https://<reviewbuddy-host>/webhooks/gitlab` and set
+   **Secret token** to `GITLAB_WEBHOOK_TOKEN`. Use `GET /healthz` for the worker probe.
+   [GitLab group webhooks](https://docs.gitlab.com/user/project/integrations/webhooks/#group-webhooks)
+
+If upgrading a single-project deployment, keep its existing `gitlab.project_id`
+for the first startup so ReviewBuddy can import the queued jobs and publication
+state. The legacy setting serves only this migration and can be removed afterward.
 
 The default clean outcome is a comment. Set `review.auto_approve: true` to also
 approve a clean review. GitLab receives the exact reviewed SHA with the approval.
@@ -74,10 +81,11 @@ deployment after updating the ConfigMap or Secret.
 ## Review lifecycle and memory
 
 - The webhook queues opens, reopens, new commits, target branch changes, and
-  draft-state changes. Closed and draft MRs are skipped. The worker fetches
+  draft-state changes. The worker checks access to the target project and MR
+  using the PAT. It skips inaccessible, closed, and draft MRs, then fetches
   `refs/merge-requests/<iid>/head` from the target project and checks out the
-  exact SHA in a persistent clone. This also covers GitLab fork refs without
-  separately configuring the source project.
+  exact SHA in that project's persistent clone. GitLab fork refs work through
+  the target project's webhook and repository.
 - The default prompt prioritizes actionable regressions, with Agno skills for
   correctness, defensive security, and compatibility. ReviewBuddy sends diff
   and relevant source text to the configured OpenAI model. Its code tools read
