@@ -1,0 +1,6 @@
+services:
+  reviewbuddy:
+    ports:
+      - "8000:8000"
+    environment:
+      GITLAB_WEBHOOK_TOKEN: ${GITLAB_WEBHOOK_TOKEN:?Set GITLAB_WEBHOOK_TOKEN}

@@ -1,3 +1,4 @@
+"""Run ReviewBuddy from the command line."""
 
 import logging
 import os
@@ -10,13 +11,16 @@ from .config import Secrets, Settings
 
 
 def main() -> None:
+    """Serve webhooks or bind the polling health endpoint to loopback."""
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s %(message)s")
     logging.getLogger("reviewbuddy").setLevel(logging.INFO)
     data_dir = Path(os.environ.get("REVIEWBUDDY_DATA_DIR", "data")).resolve()
-    app = create_app(Settings(), Secrets(), data_dir)
+    settings = Settings()
+    app = create_app(settings, Secrets(), data_dir)
+    host = "127.0.0.1" if settings.gitlab.mode == "polling" else os.environ.get("REVIEWBUDDY_HOST", "0.0.0.0")
     uvicorn.run(
         app,
-        host=os.environ.get("REVIEWBUDDY_HOST", "0.0.0.0"),
+        host=host,
         port=int(os.environ.get("REVIEWBUDDY_PORT", "8000")),
         workers=1,
     )

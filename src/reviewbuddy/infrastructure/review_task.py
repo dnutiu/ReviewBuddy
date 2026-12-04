@@ -1,3 +1,5 @@
+"""Run a review or publish a failure comment in a worker process."""
+
 import fcntl
 import logging
 import sqlite3
@@ -16,12 +18,13 @@ from .git import GitCheckout
 from .gitlab import GitLabGateway
 from .sqlite import SqliteProjectMemoryRepository, SqliteReviewRepository
 
+# Record unexpected worker errors with the affected merge request.
 logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class ReviewTask:
-    """Picklable process-pool entry point. The SQLite adapters hold paths only."""
+    """Carry the settings and database paths needed by a worker process."""
 
     settings: Settings
     data_dir: Path
@@ -32,6 +35,7 @@ class ReviewTask:
     openai_api_key: SecretStr
 
     def __call__(self, job: Job) -> str | None:
+        """Run the job and return a safe explanation if it fails."""
         try:
             self._run(job)
         except ReviewFailure as error:
@@ -53,6 +57,7 @@ class ReviewTask:
         return None
 
     def _run(self, job: Job) -> None:
+        """Take the merge request lock before processing the job."""
         locks = self.data_dir / "merge-request-locks"
         locks.mkdir(parents=True, exist_ok=True)
         with (locks / f"{self.origin}-{job.project_id}-{job.iid}.lock").open("a") as lock:
@@ -64,6 +69,7 @@ class ReviewTask:
             self._review_or_comment(job)
 
     def _review_or_comment(self, job: Job) -> None:
+        """Open a GitLab connection and review the code or report a prior failure."""
         config = self.settings.review
         url = self.settings.gitlab.url
         token = self.gitlab_token.get_secret_value()

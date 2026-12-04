@@ -1,3 +1,5 @@
+"""Store review jobs, publication plans, and project history in SQLite."""
+
 import json
 import sqlite3
 import time
@@ -19,9 +21,10 @@ from .diff_position import decode_position, encode_position
 
 
 class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
-    """Durable webhook queue and outbound review plans."""
+    """Keep the review queue and publication plans across restarts."""
 
     def __init__(self, path: Path):
+        """Prepare the database and requeue work interrupted during a restart."""
         self.path = path
         with self._connect() as db:
             db.execute("PRAGMA journal_mode = WAL")
@@ -53,6 +56,7 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Open a short-lived connection and close it after the transaction."""
         db = sqlite3.connect(self.path, timeout=5)
         try:
             with db:
@@ -80,20 +84,26 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
                 SELECT key, plan, done FROM legacy.reviews
                 """)
 
-    def enqueue(self, key: str, project_id: int, iid: int, head: str) -> bool:
+    def enqueue(self, key: str, project_id: int, iid: int, head: str, *, retry_failed: bool = True) -> bool:
+        """Queue a new delivery and retry a failed delivery when requested."""
         with self._connect() as db:
             row = db.execute(
                 """
                 INSERT INTO jobs (key, project_id, iid, head, available_at) VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(project_id, key) DO UPDATE SET state = 'queued', attempts = 0,
                     failure_reason = NULL, available_at = excluded.available_at
-                    WHERE jobs.state = 'failed'
+                    WHERE jobs.state = 'failed' AND ?
                 """,
-                (key, project_id, iid, head, time.time()),
+                (key, project_id, iid, head, time.time(), retry_failed),
             )
             return row.rowcount > 0
 
     def claim(self, *, max_per_project: int) -> Job | None:
+        """Mark the next eligible job as running and count the attempt.
+
+        Skip projects at their running job limit and merge requests that
+        already have a running job.
+        """
         with self._connect() as db:
             row = db.execute(
                 """
@@ -119,6 +129,7 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
         return Job(*row) if row else None
 
     def finish(self, job: Job) -> None:
+        """Mark a successfully processed job as done."""
         with self._connect() as db:
             db.execute(
                 "UPDATE jobs SET state = 'done' WHERE project_id = ? AND key = ?",
@@ -126,6 +137,7 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
             )
 
     def fail(self, job: Job, retry_delay_seconds: int | None) -> None:
+        """Mark a job as failed or make it available again after a delay."""
         state = "failed" if retry_delay_seconds is None else "queued"
         with self._connect() as db:
             db.execute(
@@ -134,6 +146,7 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
             )
 
     def queue_failure_comment(self, job: Job, reason: str) -> None:
+        """Reuse the job entry to post a failure comment with fresh attempts."""
         with self._connect() as db:
             db.execute(
                 """
@@ -144,6 +157,7 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
             )
 
     def review(self, key: str) -> StoredReview | None:
+        """Load a saved publication plan and rebuild its comment locations."""
         with self._connect() as db:
             row = db.execute("SELECT plan, done FROM reviews WHERE key = ?", (key,)).fetchone()
         if row is None:
@@ -157,6 +171,7 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
         return StoredReview(plan, bool(row[1]))
 
     def save_review(self, key: str, plan: PublicationPlan) -> None:
+        """Save the notes and approval decision before publishing them."""
         data = {
             "findings": [
                 {"body": note.body, "position": encode_position(note.position) if note.position else None}
@@ -170,14 +185,16 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
             db.execute("INSERT INTO reviews (key, plan) VALUES (?, ?)", (key, json.dumps(data)))
 
     def complete_review(self, key: str) -> None:
+        """Record that the plan has been fully published."""
         with self._connect() as db:
             db.execute("UPDATE reviews SET done = 1 WHERE key = ?", (key,))
 
 
 class SqliteProjectMemoryRepository(ProjectMemoryRepository):
-    """Persist Agno project entities with a bounded history for each GitLab scope."""
+    """Store recent review outcomes in an Agno memory record for each project."""
 
     def __init__(self, path: Path):
+        """Create the project history table if it is missing."""
         self.path = path
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("""
@@ -190,6 +207,7 @@ class SqliteProjectMemoryRepository(ProjectMemoryRepository):
             """)
 
     def _entity(self, db: sqlite3.Connection, namespace: str, project_id: int) -> EntityMemory:
+        """Load the project memory record or start an empty one."""
         row = db.execute(
             "SELECT entity FROM project_memory WHERE namespace = ? AND project_id = ?",
             (namespace, project_id),
@@ -199,11 +217,13 @@ class SqliteProjectMemoryRepository(ProjectMemoryRepository):
         return EntityMemory(entity_id=f"project_{project_id}", entity_type="project")
 
     def recall(self, namespace: str, project_id: int) -> list[str]:
+        """Return up to eight recent outcomes for the project."""
         with closing(sqlite3.connect(self.path)) as db:
             entity = self._entity(db, namespace, project_id)
         return [event["content"] for event in entity.events[-8:]]
 
     def record(self, namespace: str, project_id: int, name: str, outcome: str) -> None:
+        """Save one outcome and keep the latest thirty events in the project's history."""
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             entity = self._entity(db, namespace, project_id)

@@ -1,9 +1,11 @@
+"""Load and validate ReviewBuddy settings and credentials."""
+
 import os
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, SecretStr, field_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -13,10 +15,14 @@ from pydantic_settings import (
 
 
 class Options(BaseModel):
+    """Give each settings section common rules for keys and whitespace."""
+
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
 class ModelConfig(Options):
+    """Choose the review model and set its reasoning level and timeout."""
+
     provider: Literal["openai"]
     id: str = Field(min_length=1)
     reasoning_effort: Literal["low", "medium", "high"] | None = None
@@ -24,12 +30,18 @@ class ModelConfig(Options):
 
 
 class GitLabConfig(Options):
+    """Choose the GitLab instance, how to discover MRs, and what to poll."""
+
     url: str
+    mode: Literal["webhook", "polling"] = "polling"
+    poll_interval_seconds: int = Field(default=60, gt=0)
+    poll_project_ids: tuple[PositiveInt, ...] = ()
     legacy_project_id: int | None = Field(default=None, gt=0, validation_alias="project_id")
 
     @field_validator("url")
     @classmethod
     def validate_url(cls, value: str) -> str:
+        """Check that the URL is a GitLab HTTPS base URL without credentials."""
         url = urlsplit(value)
         if (
             url.scheme != "https"
@@ -46,6 +58,8 @@ class GitLabConfig(Options):
 
 
 class ReviewConfig(Options):
+    """Set review limits, concurrency, and automatic approval behavior."""
+
     auto_approve: bool = False
     max_concurrent_reviews: int = Field(default=10, ge=1, le=16)
     max_concurrent_reviews_per_project: int = Field(default=5, ge=1, le=16)
@@ -55,6 +69,8 @@ class ReviewConfig(Options):
 
 
 class Settings(BaseSettings):
+    """Collect model, GitLab, review, and prompt settings from YAML."""
+
     model_config = SettingsConfigDict(
         extra="forbid",
         hide_input_in_errors=True,
@@ -76,6 +92,7 @@ class Settings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """Locate the YAML file and let explicit values override it."""
         data_dir = Path(os.environ.get("REVIEWBUDDY_DATA_DIR", "data"))
         config_path = Path(os.environ.get("REVIEWBUDDY_CONFIG", data_dir / "config.yaml"))
         if not config_path.is_file():
@@ -86,15 +103,20 @@ class Settings(BaseSettings):
 
 
 class Secrets(BaseSettings):
-    model_config = SettingsConfigDict(hide_input_in_errors=True)
+    """Read the GitLab and model credentials from the environment."""
+
+    model_config = SettingsConfigDict(hide_input_in_errors=True, env_ignore_empty=True)
 
     gitlab_token: SecretStr
-    gitlab_webhook_token: SecretStr
+    gitlab_webhook_token: SecretStr | None = None
     openai_api_key: SecretStr
 
     @field_validator("gitlab_token", "gitlab_webhook_token", "openai_api_key")
     @classmethod
-    def validate_secret(cls, value: SecretStr) -> SecretStr:
-        if not value.get_secret_value() or any(char.isspace() for char in value.get_secret_value()):
+    def validate_secret(cls, value: SecretStr | None) -> SecretStr | None:
+        """Check that any supplied credential has a value and no whitespace."""
+        if value is not None and (
+            not value.get_secret_value() or any(char.isspace() for char in value.get_secret_value())
+        ):
             raise ValueError("secret must be nonempty and contain no whitespace")
         return value

@@ -50,14 +50,17 @@ spec:
             capabilities:
               drop:
                 - ALL
-          readinessProbe:
-            httpGet:
-              path: /healthz
-              port: http
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              port: http
+          readinessProbe: &localHealthProbe
+            exec:
+              command:
+                - /app/.venv/bin/python
+                - -c
+                - >-
+                  import os, urllib.request;
+                  port = os.getenv('REVIEWBUDDY_PORT', '8000');
+                  urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=2).close()
+            timeoutSeconds: 3
+          livenessProbe: *localHealthProbe
           volumeMounts:
             - name: data
               mountPath: /data
@@ -71,14 +74,3 @@ spec:
         - name: config
           configMap:
             name: reviewbuddy-config
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: reviewbuddy
-spec:
-  selector:
-    app: reviewbuddy
-  ports:
-    - port: 8000
-      targetPort: http

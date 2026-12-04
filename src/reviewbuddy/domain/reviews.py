@@ -1,15 +1,22 @@
+"""Define review results and check findings against the actual code changes."""
+
 from dataclasses import dataclass, field
 from typing import Literal
 
 from .merge_requests import DiffRefs
 
+# These values describe the overall outcome of a review.
 Verdict = Literal["findings", "clean", "incomplete"]
+# These levels describe the effect of an individual finding.
 Severity = Literal["critical", "high", "medium", "low"]
+# A line can belong to the version before or after a change.
 DiffSide = Literal["old", "new"]
 
 
 @dataclass
 class FileDiff:
+    """Hold one file's changes and the line numbers they affect."""
+
     old_path: str
     new_path: str
     patch: str = ""
@@ -19,12 +26,16 @@ class FileDiff:
 
 @dataclass
 class Patch:
+    """Hold the available file diffs and explain any gaps in coverage."""
+
     files: list[FileDiff] = field(default_factory=list)
     limitations: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
 class Finding:
+    """Describe a problem, its location, its impact, and a suggested fix."""
+
     severity: Severity
     path: str
     side: Literal["old", "new", "file"]
@@ -36,6 +47,8 @@ class Finding:
 
 @dataclass(frozen=True)
 class ReviewResult:
+    """Hold the review engine's verdict, summary, and proposed findings."""
+
     verdict: Verdict
     summary: str
     findings: list[Finding]
@@ -43,6 +56,8 @@ class ReviewResult:
 
 @dataclass(frozen=True)
 class DiffPosition:
+    """Identify a changed line in a specific merge request diff."""
+
     refs: DiffRefs
     old_path: str
     new_path: str
@@ -52,12 +67,16 @@ class DiffPosition:
 
 @dataclass(frozen=True)
 class VerifiedFinding:
+    """Pair a checked finding with its optional inline location."""
+
     finding: Finding
     position: DiffPosition | None
 
 
 @dataclass(frozen=True)
 class ReviewDecision:
+    """Hold the verdict and findings the service can publish."""
+
     verdict: Verdict
     findings: list[VerifiedFinding]
     summary: str
@@ -65,6 +84,7 @@ class ReviewDecision:
 
 
 def _finding_position(finding: Finding, patch: Patch, refs: DiffRefs) -> DiffPosition | None:
+    """Find the added or removed line named by a finding."""
     for file in patch.files:
         if finding.side == "new" and finding.path == file.new_path and finding.line in file.additions:
             return DiffPosition(refs, file.old_path, file.new_path, "new", finding.line)
@@ -74,6 +94,11 @@ def _finding_position(finding: Finding, patch: Patch, refs: DiffRefs) -> DiffPos
 
 
 def evaluate_review(result: ReviewResult, patch: Patch, refs: DiffRefs) -> ReviewDecision:
+    """Check proposed findings and decide how complete the review is.
+
+    Keep findings that point to a changed line or file, and remove duplicates.
+    Incomplete coverage or an invalid finding makes the review incomplete.
+    """
     findings: list[VerifiedFinding] = []
     limitations = patch.limitations.copy()
     seen: set[tuple[str, str, int, str]] = set()

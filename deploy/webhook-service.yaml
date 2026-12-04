@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: reviewbuddy
+spec:
+  selector:
+    app: reviewbuddy
+  ports:
+    - port: 8000
+      targetPort: http

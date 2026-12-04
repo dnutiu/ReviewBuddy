@@ -1,3 +1,5 @@
+"""Receive GitLab webhooks and expose the worker health endpoint."""
+
 import hashlib
 import hmac
 from typing import Annotated, Any
@@ -13,10 +15,13 @@ from starlette.types import Lifespan
 from ..application.repositories import ReviewJobRepository
 from ..domain.merge_requests import COMMIT_SHA_PATTERN
 
+# Validate the commit ID before placing a webhook on the queue.
 commit_adapter = TypeAdapter(Annotated[str, StringConstraints(pattern=COMMIT_SHA_PATTERN)])
 
 
 class HookAttributes(BaseModel):
+    """Read the merge request, commit, and action from a webhook."""
+
     action: str
     iid: PositiveInt
     target_project_id: PositiveInt
@@ -25,11 +30,14 @@ class HookAttributes(BaseModel):
 
 
 class MergeRequestHook(BaseModel):
+    """Represent a GitLab merge request event and its changed fields."""
+
     object_kind: str
     object_attributes: HookAttributes
     changes: dict[str, Any] = Field(default_factory=dict)
 
     def should_review(self) -> bool:
+        """Check whether the event opens a review or changes what should be reviewed."""
         attrs = self.object_attributes
         if attrs.action in {"open", "reopen"}:
             return True
@@ -38,13 +46,20 @@ class MergeRequestHook(BaseModel):
         return bool(attrs.oldrev or {"draft", "work_in_progress", "target_branch"} & self.changes.keys())
 
 
-def create_web_app(webhook_token: bytes, lifespan: Lifespan[Starlette]) -> Starlette:
+def create_web_app(webhook_token: bytes | None, lifespan: Lifespan[Starlette]) -> Starlette:
+    """Serve the health route and enable webhooks when a token is configured."""
+
     async def health(request: Request) -> JSONResponse:
-        alive = request.app.state.worker.is_alive()
+        """Report whether the review coordinator and optional poller are running."""
+        poller = request.app.state.poller
+        alive = request.app.state.worker.is_alive() and (poller is None or poller.is_alive())
         return JSONResponse({"ok": alive}, status_code=200 if alive else 503)
 
     async def hook(request: Request) -> JSONResponse:
-        if not hmac.compare_digest(request.headers.get("X-Gitlab-Token", "").encode(), webhook_token):
+        """Authenticate the webhook and queue valid merge request events."""
+        if webhook_token is None or not hmac.compare_digest(
+            request.headers.get("X-Gitlab-Token", "").encode(), webhook_token
+        ):
             return JSONResponse({"detail": "Invalid webhook token"}, status_code=401)
         if not request.app.state.worker.is_alive():
             return JSONResponse({"detail": "Review worker unavailable"}, status_code=503)
@@ -77,10 +92,7 @@ def create_web_app(webhook_token: bytes, lifespan: Lifespan[Starlette]) -> Starl
             status_code=202 if added else 200,
         )
 
-    return Starlette(
-        lifespan=lifespan,
-        routes=[
-            Route("/healthz", health),
-            Route("/webhooks/gitlab", hook, methods=["POST"]),
-        ],
-    )
+    routes = [Route("/healthz", health)]
+    if webhook_token is not None:
+        routes.append(Route("/webhooks/gitlab", hook, methods=["POST"]))
+    return Starlette(lifespan=lifespan, routes=routes)

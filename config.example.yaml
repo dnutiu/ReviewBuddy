@@ -1,5 +1,8 @@
 gitlab:
   url: https://gitlab.example.com
+  mode: polling
+  poll_interval_seconds: 60
+  poll_project_ids: []
 
 model:
   provider: openai

@@ -1,3 +1,5 @@
+"""Connect the web server, storage, and worker pool at startup."""
+
 import asyncio
 import fcntl
 import hashlib
@@ -11,16 +13,26 @@ from pathlib import Path
 
 from starlette.applications import Starlette
 
+from .application.polling import poll
 from .application.worker import work
 from .config import Secrets, Settings
+from .infrastructure.gitlab import GitLabGateway
 from .infrastructure.review_task import ReviewTask
 from .infrastructure.sqlite import SqliteProjectMemoryRepository, SqliteReviewRepository
 from .interfaces.web import create_web_app
 
 
 def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlette:
+    """Start the shared review workflow with the configured source of review jobs."""
+    webhook_token = None
+    if settings.gitlab.mode == "webhook":
+        if secrets.gitlab_webhook_token is None:
+            raise ValueError("GITLAB_WEBHOOK_TOKEN is required in webhook mode")
+        webhook_token = secrets.gitlab_webhook_token.get_secret_value().encode()
+
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
+        """Run the coordinator and optional poller under the data directory lock."""
         data_dir.mkdir(parents=True, exist_ok=True)
         with (data_dir / "worker.lock").open("a") as lock:
             try:
@@ -63,11 +75,33 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
             )
             app.state.jobs = jobs
             app.state.worker = worker
-            worker.start()
+            app.state.poller = None
+            threads = [worker]
+            gitlab = None
+            if settings.gitlab.mode == "polling":
+                gitlab = GitLabGateway(gitlab_url, secrets.gitlab_token.get_secret_value())
+                poller = threading.Thread(
+                    target=poll,
+                    args=(gitlab, jobs, stop),
+                    kwargs={
+                        "interval_seconds": settings.gitlab.poll_interval_seconds,
+                        "project_ids": settings.gitlab.poll_project_ids,
+                    },
+                    daemon=True,
+                    name="gitlab-poller",
+                )
+                app.state.poller = poller
+                threads.append(poller)
             try:
+                for thread in threads:
+                    thread.start()
                 yield
             finally:
                 stop.set()
-                await asyncio.to_thread(worker.join)
+                try:
+                    await asyncio.gather(*(asyncio.to_thread(thread.join) for thread in threads if thread.ident))
+                finally:
+                    if gitlab is not None:
+                        gitlab.close()
 
-    return create_web_app(secrets.gitlab_webhook_token.get_secret_value().encode(), lifespan)
+    return create_web_app(webhook_token, lifespan)

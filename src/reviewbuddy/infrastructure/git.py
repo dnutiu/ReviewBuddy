@@ -1,3 +1,5 @@
+"""Cache Git repositories and open isolated worktrees for reviews."""
+
 import base64
 import fcntl
 import os
@@ -17,20 +19,30 @@ from ..config import ReviewConfig
 from ..domain.merge_requests import DiffRefs, Project
 from ..domain.reviews import FileDiff, Patch
 
+# Capture the starting line numbers from a Git diff hunk header.
 HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
 class GitError(ReviewFailure):
+    """Report a Git operation failure in terms safe to share with the author."""
+
     pass
 
 
 class OutputLimit(GitError):
+    """Signal that a Git command produced more output than the review can use."""
+
     pass
 
 
 def git(
     cwd: Path, *args: str, token: str | None = None, limit: int = 1024 * 1024
 ) -> bytes:
+    """Run Git with a timeout and a maximum output size.
+
+    Use a controlled environment and pass credentials to Git only when the
+    caller supplies a token for a remote operation.
+    """
     config = {
         "core.hooksPath": os.devnull,
         "credential.helper": "",
@@ -88,6 +100,7 @@ def git(
 
 
 def _read_hunks(file: FileDiff, patch: str) -> None:
+    """Record the added and removed line numbers from the file's diff."""
     file.patch = patch
     old_line = new_line = 0
     in_hunk = False
@@ -107,13 +120,17 @@ def _read_hunks(file: FileDiff, patch: str) -> None:
 
 
 class GitCheckout:
+    """Reuse a project's Git cache while giving each review its own directory."""
+
     def __init__(self, cache: Path, origin: str, gitlab_url: str, token: str, config: ReviewConfig):
+        """Set the cache location and GitLab connection details."""
         self.cache = cache.resolve() / origin
         self.gitlab_url = gitlab_url
         self.token = token
         self.config = config
 
     def _repository_url(self, project: Project) -> str:
+        """Build the clone URL from the configured host and the project path."""
         parts = project.path_with_namespace.split("/")
         if len(parts) < 2 or any(not part or part in {".", ".."} for part in parts):
             raise ValueError("Invalid GitLab project path")
@@ -122,6 +139,11 @@ class GitCheckout:
 
     @contextmanager
     def checkout(self, project: Project, iid: int, refs: DiffRefs) -> Iterator["GitRevision"]:
+        """Fetch the merge request and open a worktree at the expected commit.
+
+        Lock the shared project cache while updating refs and worktrees.
+        Release the lock during the review and remove the worktree afterward.
+        """
         url = self._repository_url(project)
         cache = self.cache
         project_path = cache / str(project.id)
@@ -158,12 +180,20 @@ class GitCheckout:
 
 
 class GitRevision:
+    """Read the changes and files for the exact revision under review."""
+
     def __init__(self, path: Path, refs: DiffRefs, config: ReviewConfig):
+        """Store the worktree path, commit IDs, and review limits."""
         self.path = path
         self.refs = refs
         self.config = config
 
     def patch(self) -> Patch:
+        """Read changed files and their diffs within the review limits.
+
+        Record gaps when a binary, submodule, or large change keeps the full
+        patch from being reviewed.
+        """
         patch = Patch()
         revs = (self.refs.base_sha, self.refs.head_sha)
         options = ("--find-renames", "--no-ext-diff", "--no-textconv")

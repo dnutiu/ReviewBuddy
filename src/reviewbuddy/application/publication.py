@@ -1,3 +1,5 @@
+"""Turn review decisions and failures into GitLab notes."""
+
 import html
 import re
 from dataclasses import dataclass
@@ -8,12 +10,16 @@ from ..domain.reviews import DiffPosition, ReviewDecision, Verdict
 
 @dataclass(frozen=True)
 class Note:
+    """Hold a comment and its optional inline location."""
+
     body: str
     position: DiffPosition | None = None
 
 
 @dataclass(frozen=True)
 class PublicationPlan:
+    """Keep the notes, summary, verdict, and approval decision for a review."""
+
     findings: list[Note]
     summary: str
     verdict: Verdict
@@ -21,11 +27,13 @@ class PublicationPlan:
 
 
 def _safe_text(value: str, limit: int) -> str:
+    """Shorten text, put it on one line, and escape markup characters."""
     text = " ".join(value[:limit].split())
     return re.sub(r"([\\`*_{}\[\]()!#@|])", r"\\\1", html.escape(text, quote=False))
 
 
 def failure_note(head: str, reason: str) -> Note:
+    """Explain which commit failed review and why."""
     return Note(
         "**ReviewBuddy · Review failed**\n\n"
         f"Review of commit `{head[:12]}` failed after retries.\n\n"
@@ -36,6 +44,7 @@ def failure_note(head: str, reason: str) -> Note:
 def plan_publication(
     decision: ReviewDecision, refs: DiffRefs, auto_approve: bool
 ) -> PublicationPlan:
+    """Format the findings and summary, and flag clean reviews for approval."""
     notes: list[Note] = []
     for verified in decision.findings:
         finding = verified.finding

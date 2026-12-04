@@ -1,3 +1,5 @@
+"""Test process pool scheduling, recovery, and failure notifications."""
+
 import multiprocessing
 import os
 import sqlite3
@@ -16,6 +18,7 @@ from reviewbuddy.infrastructure.sqlite import SqliteReviewRepository
 
 
 def wait_for_file(path: Path) -> bool:
+    """Wait briefly for another process to create a test marker."""
     deadline = time.monotonic() + 10
     while not path.exists():
         if time.monotonic() >= deadline:
@@ -25,6 +28,7 @@ def wait_for_file(path: Path) -> bool:
 
 
 def run_parallel_job(directory: Path, job: Job) -> str | None:
+    """Use marker files to check when each project job starts or finishes."""
     if job.key == "first":
         (directory / "first").write_text(str(os.getpid()))
         if not wait_for_file(directory / "other-project"):
@@ -40,6 +44,7 @@ def run_parallel_job(directory: Path, job: Job) -> str | None:
 
 
 def run_crashing_job(directory: Path, job: Job) -> str | None:
+    """Crash the review worker and record the reason carried by its failure job."""
     if job.failure_reason is None:
         os._exit(7)
     (directory / "failure-comment").write_text(job.failure_reason)
@@ -47,6 +52,7 @@ def run_crashing_job(directory: Path, job: Job) -> str | None:
 
 
 def run_five_parallel_jobs(directory: Path, job: Job) -> str | None:
+    """Keep five jobs active at once by waiting for all their markers."""
     (directory / f"mr-{job.iid}").write_text(str(os.getpid()))
     for iid in range(1, 6):
         if not wait_for_file(directory / f"mr-{iid}"):
@@ -55,7 +61,10 @@ def run_five_parallel_jobs(directory: Path, job: Job) -> str | None:
 
 
 class WorkerTest(unittest.TestCase):
+    """Exercise the coordinator and SQLite queue with local worker processes."""
+
     def setUp(self):
+        """Create a fresh SQLite queue and a commit ID for test jobs."""
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name)
@@ -63,6 +72,7 @@ class WorkerTest(unittest.TestCase):
         self.head = "2" * 40
 
     def _run_until(self, task, completed, *, max_workers: int = 2, max_per_project: int = 1) -> None:
+        """Run the coordinator until the expected result appears, then stop it."""
         stop = threading.Event()
         pool = partial(
             ProcessPoolExecutor, max_workers=max_workers, mp_context=multiprocessing.get_context("spawn")
@@ -84,10 +94,12 @@ class WorkerTest(unittest.TestCase):
             self.assertFalse(coordinator.is_alive())
 
     def _states(self) -> dict[str, str]:
+        """Read the queued jobs and their current states."""
         with closing(sqlite3.connect(self.jobs.path)) as db:
             return dict(db.execute("SELECT key, state FROM jobs"))
 
     def test_pool_runs_different_projects_in_parallel_and_serializes_each_project(self):
+        """Verify that a project limit of one still allows other projects to run."""
         self.jobs.enqueue("first", 10, 1, self.head)
         self.jobs.enqueue("same-project", 10, 2, self.head)
         self.jobs.enqueue("other-project", 20, 1, self.head)
@@ -101,6 +113,7 @@ class WorkerTest(unittest.TestCase):
         self.assertTrue((self.path / "same-project-complete").exists())
 
     def test_pool_can_review_five_merge_requests_in_one_project_at_once(self):
+        """Verify that one project can run five independent review processes."""
         for iid in range(1, 6):
             self.jobs.enqueue(f"mr-{iid}", 10, iid, self.head)
 
@@ -116,6 +129,7 @@ class WorkerTest(unittest.TestCase):
         self.assertNotIn(str(os.getpid()), pids)
 
     def test_claim_enforces_project_capacity_and_merge_request_exclusion(self):
+        """Check the project limit and that only one job per merge request can run."""
         self.jobs.enqueue("first", 10, 1, self.head)
         self.jobs.enqueue("same-mr", 10, 1, "3" * 40)
         self.jobs.enqueue("second", 10, 2, self.head)
@@ -134,6 +148,7 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(self.jobs.claim(max_per_project=2).key, "third")
 
     def test_broken_pool_is_replaced_to_post_the_terminal_failure(self):
+        """Check that a new process pool can handle the crashed job's final failure."""
         self.jobs.enqueue("crash", 10, 1, self.head)
         with closing(sqlite3.connect(self.jobs.path)) as db, db:
             db.execute("UPDATE jobs SET attempts = 5")
@@ -146,6 +161,7 @@ class WorkerTest(unittest.TestCase):
         )
 
     def test_failure_notification_survives_restart_and_can_be_retried(self):
+        """Check that an interrupted failure comment can resume from SQLite."""
         old_path = self.path / "old-schema.sqlite3"
         with closing(sqlite3.connect(old_path)) as db, db:
             db.execute("""

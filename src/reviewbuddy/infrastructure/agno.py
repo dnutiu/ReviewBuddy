@@ -1,3 +1,5 @@
+"""Use Agno and OpenAI to review a merge request and collect findings."""
+
 import json
 from dataclasses import asdict
 from pathlib import Path
@@ -17,6 +19,8 @@ from ..domain.reviews import Finding, Patch, ReviewResult, Severity, Verdict
 
 
 class FindingResponse(BaseModel):
+    """Describe one finding in the format expected from the model."""
+
     severity: Severity
     path: str
     side: Literal["old", "new", "file"]
@@ -27,12 +31,15 @@ class FindingResponse(BaseModel):
 
 
 class ReviewResponse(BaseModel):
+    """Describe the verdict, summary, and findings expected from the model."""
+
     verdict: Verdict
     summary: str
     findings: list[FindingResponse]
 
 
 def build_model(config: ModelConfig, api_key: str) -> OpenAIResponses:
+    """Create the OpenAI model using the configured ID, timeout, and reasoning level."""
     return OpenAIResponses(
         id=config.id,
         api_key=api_key,
@@ -47,7 +54,10 @@ def build_model(config: ModelConfig, api_key: str) -> OpenAIResponses:
 
 
 class AgnoReviewEngine:
+    """Give the review agent its instructions, tools, and source context."""
+
     def __init__(self, settings: Settings, api_key: str):
+        """Store the settings and credentials used to build the review agent."""
         self.settings = settings
         self.api_key = api_key
 
@@ -55,6 +65,11 @@ class AgnoReviewEngine:
         self, project: Project, mr: MergeRequest, source: SourceRevision,
         patch: Patch, history: list[str],
     ) -> ReviewResult:
+        """Ask the agent to analyze the patch and return structured findings.
+
+        Give the agent read access to the selected revision and provide the
+        project's recent review outcomes as context.
+        """
         settings = self.settings
         agent = Agent(
             name="ReviewBuddy",

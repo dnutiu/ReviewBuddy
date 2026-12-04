@@ -1,3 +1,5 @@
+"""Run queued jobs in a process pool and handle their results."""
+
 import logging
 import threading
 from collections.abc import Callable
@@ -5,10 +7,12 @@ from concurrent.futures import FIRST_COMPLETED, BrokenExecutor, Executor, Future
 
 from .repositories import Job, ReviewJobRepository
 
+# Log failed jobs, retries, and process pool errors.
 logger = logging.getLogger(__name__)
 
 
 def _complete(jobs: ReviewJobRepository, job: Job, reason: str | None) -> None:
+    """Record success, schedule a retry, or queue a final failure comment."""
     if reason is None:
         if job.failure_reason is None:
             jobs.finish(job)
@@ -40,6 +44,11 @@ def work(
     max_workers: int,
     max_per_project: int,
 ) -> None:
+    """Fill the process pool from the queue and wait for completed jobs.
+
+    Respect the project limit when claiming work, rebuild a broken pool, and
+    finish tracking submitted jobs when the service stops.
+    """
     pool = make_pool()
     pending: dict[Future[str | None], Job] = {}
     broken = False

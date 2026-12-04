@@ -10,9 +10,10 @@ fully reviewed revision with zero findings.
 ## Configure GitLab and the reviewer
 
 1. Copy `config.example.yaml` to `config.yaml`. Set `gitlab.url` to the canonical
-   HTTPS URL of your GitLab instance. Each webhook identifies its target
-   project. The file also defines the model, system prompt, review instructions,
-   and review limits. Restart the service after editing it.
+   HTTPS URL of your GitLab instance. The service defaults to polling. Set
+   `gitlab.mode: webhook` to enable webhooks. The file also defines the model,
+   system prompt, review instructions, and review limits. Restart the service
+   after editing it.
 2. Create a dedicated GitLab service account and a personal access token with
    the `api` scope. Add the account to the projects or groups it should review
    with the Developer role. The service uses this PAT for Git over HTTPS and the
@@ -20,16 +21,37 @@ fully reviewed revision with zero findings.
    On installations without service accounts, use a dedicated bot user with the
    same project access.
    [GitLab service accounts](https://docs.gitlab.com/user/profile/service_accounts/)
-3. Inject `GITLAB_TOKEN`, `GITLAB_WEBHOOK_TOKEN`, and `OPENAI_API_KEY` as environment
-   variables. Use a separate random value for the webhook token. Docker Compose
-   accepts them from the shell or an ignored `.env` file. The YAML contains only
-   non-secret settings and is loaded through Pydantic Settings.
-4. Start the server and make it reachable from GitLab over HTTPS. Create a
-   webhook for **Merge request events** in each project, or use a group webhook
-   to cover projects in the group and its subgroups where your GitLab tier supports it.
-   Point each webhook at `https://<reviewbuddy-host>/webhooks/gitlab` and set
-   **Secret token** to `GITLAB_WEBHOOK_TOKEN`. Use `GET /healthz` for the worker probe.
-   [GitLab group webhooks](https://docs.gitlab.com/user/project/integrations/webhooks/#group-webhooks)
+3. Inject `GITLAB_TOKEN` and `OPENAI_API_KEY` as environment variables. Webhook
+   mode also requires a separate random `GITLAB_WEBHOOK_TOKEN`. Docker Compose
+   accepts them from the shell or an ignored `.env` file. Pydantic Settings
+   loads the non-secret settings from YAML.
+
+### Webhook mode
+
+Set `gitlab.mode: webhook` and make the server reachable from GitLab over HTTPS.
+When upgrading an existing webhook deployment, set the mode explicitly in
+`config.yaml`. Create a webhook for **Merge request events** in each project,
+or use a group webhook where your GitLab tier supports it. Point it at
+`https://<reviewbuddy-host>/webhooks/gitlab` and set **Secret token** to
+`GITLAB_WEBHOOK_TOKEN`. [GitLab group webhooks](https://docs.gitlab.com/user/project/integrations/webhooks/#group-webhooks)
+
+### Polling mode
+
+```yaml
+gitlab:
+  url: https://gitlab.example.com
+  mode: polling
+  poll_interval_seconds: 60
+  poll_project_ids: []
+```
+
+Polling starts with an immediate scan and repeats at the configured interval.
+The first scan includes existing open, non-draft merge requests. Leave
+`poll_project_ids` empty to discover active projects where the service account
+has membership, or specify numeric project IDs to limit the scope. Polling
+queues each ready diff once, including across restarts. The health endpoint
+listens on loopback. ReviewBuddy only needs outbound access to GitLab and
+OpenAI. [GitLab Projects API](https://docs.gitlab.com/api/projects/#list-all-projects)
 
 If upgrading a single-project deployment, keep its existing `gitlab.project_id`
 for the first startup so ReviewBuddy can import the queued jobs and publication
@@ -45,9 +67,16 @@ limits suppress automatic approval. [GitLab approvals API](https://docs.gitlab.c
 
 ```sh
 cp config.example.yaml config.yaml
-# Edit config.yaml and supply the three environment variables above.
+# Edit config.yaml and supply GITLAB_TOKEN and OPENAI_API_KEY.
 docker compose up --build -d
 docker compose logs -f reviewbuddy
+```
+
+The default Compose setup publishes no host ports. For webhook mode, set
+`gitlab.mode: webhook` and use the overlay to publish port 8000.
+
+```sh
+docker compose -f compose.yaml -f compose.webhook.yaml up --build -d
 ```
 
 Compose mounts `config.yaml` read-only and stores the clone cache, work queue,
@@ -58,14 +87,15 @@ runs as UID/GID 10001, which needs write access to the data mount.
 
 For local development on Linux or macOS with Git, set `REVIEWBUDDY_CONFIG=config.yaml`
 and run `uv run --locked reviewbuddy`. Local state defaults to `./data`.
-`REVIEWBUDDY_DATA_DIR`, `REVIEWBUDDY_HOST`, and `REVIEWBUDDY_PORT` override the
-data directory and HTTP bind address. The default port is 8000.
+`REVIEWBUDDY_DATA_DIR` and `REVIEWBUDDY_PORT` override the data directory and
+HTTP port. The default port is 8000. `REVIEWBUDDY_HOST` sets the bind address
+in webhook mode.
 
 ## Run on Kubernetes
 
 Build and publish the image to your registry, then replace the image reference
 in `deploy/kubernetes.yaml`. In the deployment namespace, provide a Secret
-named `reviewbuddy-secrets` with the three environment keys above and create the
+named `reviewbuddy-secrets` with the keys for the chosen mode and create the
 ConfigMap from your edited YAML.
 
 ```sh
@@ -73,19 +103,22 @@ kubectl create configmap reviewbuddy-config --from-file=config.yaml
 kubectl apply -f deploy/kubernetes.yaml
 ```
 
-The example mounts a persistent volume claim at `/data`. Expose the Service to
-GitLab through your HTTPS Ingress or internal routing. Use one replica per data
-directory. The replica owns the SQLite queue and runs its own process pool.
+The example mounts a persistent volume claim at `/data` and runs health probes
+inside the container. For webhook mode, apply `deploy/webhook-service.yaml`
+and expose the Service through an HTTPS Ingress or internal routing. Use one
+replica per data directory. The replica owns the SQLite queue and runs its own
+process pool.
 Restart the deployment after updating the ConfigMap or Secret.
 
 ## Review lifecycle and memory
 
-- The webhook queues opens, reopens, new commits, target branch changes, and
-  draft-state changes. The worker checks access to the target project and MR
+- Webhooks queue opens, reopens, new commits, target branch changes, and
+  draft-state changes. Polling discovers current ready diffs instead. The
+  worker checks access to the target project and MR
   using the PAT. It skips inaccessible, closed, and draft MRs, then fetches
   `refs/merge-requests/<iid>/head` from the target project and checks out the
   exact SHA in a detached worktree backed by the project's persistent clone.
-  GitLab fork refs work through the target project's webhook and repository.
+  GitLab fork refs work through the target project's repository.
 - One coordinator claims jobs and polls a `ProcessPoolExecutor`.
   `review.max_concurrent_reviews` limits the whole pool (default 10), and
   `review.max_concurrent_reviews_per_project` caps each project's share
@@ -122,8 +155,9 @@ Restart the deployment after updating the ConfigMap or Secret.
   persists jobs and publication plans, `SqliteProjectMemoryRepository`
   persists project memory, and `GitCheckout` handles source code clones.
   `ReviewTask` builds the service connections inside each child process.
-- `interfaces/` receives webhook traffic. `bootstrap.py` wires the concrete
-  adapters to the application and starts the coordinator.
+- `interfaces/` serves health checks and webhooks. `bootstrap.py` wires the
+  concrete adapters to the application, starts the coordinator, and starts the
+  GitLab poller in polling mode.
 
 Run the local review regression tests with `uv run --locked python -m unittest
 discover -s tests`.

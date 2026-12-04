@@ -1,3 +1,5 @@
+"""Read merge requests and publish review results through the GitLab API."""
+
 import re
 from collections.abc import Iterator
 from typing import Annotated, Any
@@ -10,22 +12,33 @@ from ..application.publication import Note
 from ..domain.merge_requests import COMMIT_SHA_PATTERN, DiffRefs, MergeRequest, Project
 from .diff_position import encode_position
 
+# Apply the commit ID format to fields read from GitLab.
 Commit = Annotated[str, StringConstraints(pattern=COMMIT_SHA_PATTERN)]
+# Find the hidden IDs that let a retry recognize comments already posted.
 MARKER = re.compile(r"<!-- reviewbuddy:([0-9a-f]{64}:[0-9]+) -->")
 
 
 class _DiffRefsResponse(BaseModel):
+    """Read the commit IDs from the GitLab diff response."""
+
     base_sha: Commit
     start_sha: Commit
     head_sha: Commit
 
 
-class _MergeRequestResponse(BaseModel):
+class _MergeRequestListing(BaseModel):
+    """Read the fields needed to select a merge request from a list."""
+
     iid: PositiveInt
-    target_project_id: PositiveInt
     state: str
     draft: bool = False
     work_in_progress: bool = False
+
+
+class _MergeRequestResponse(_MergeRequestListing):
+    """Read the GitLab fields needed to review a merge request."""
+
+    target_project_id: PositiveInt
     title: str
     description: str | None = None
     source_branch: str
@@ -37,9 +50,13 @@ class _MergeRequestResponse(BaseModel):
     @field_validator("diff_refs", mode="before")
     @classmethod
     def handle_pending_refs(cls, value: Any) -> Any:
+        """Treat missing or partially populated diff commits as pending."""
+        if isinstance(value, dict) and any(value.get(key) is None for key in ("base_sha", "start_sha", "head_sha")):
+            return None
         return value or None
 
     def to_domain(self) -> MergeRequest:
+        """Convert the GitLab response into the application's merge request."""
         refs = DiffRefs(**self.diff_refs.model_dump()) if self.diff_refs else None
         return MergeRequest(
             iid=self.iid,
@@ -57,17 +74,29 @@ class _MergeRequestResponse(BaseModel):
 
 
 class _NamespaceResponse(BaseModel):
+    """Read a GitLab project's namespace ID."""
+
     id: PositiveInt
 
 
-class _ProjectResponse(BaseModel):
+class _ProjectListing(BaseModel):
+    """Read the project ID from the GitLab project list."""
+
     id: PositiveInt
+
+
+class _ProjectResponse(_ProjectListing):
+    """Read the project ID, path, and namespace from GitLab."""
+
     path_with_namespace: str
     namespace: _NamespaceResponse
 
 
 class GitLabGateway:
+    """Use a service account to read merge requests, comment, and approve."""
+
     def __init__(self, url: str, token: str):
+        """Open an HTTP client for the configured GitLab instance."""
         self.client = httpx.Client(
             base_url=f"{url}/api/v4/",
             headers={"PRIVATE-TOKEN": token},
@@ -77,14 +106,17 @@ class GitLabGateway:
         self.user_id: int | None = None
 
     def close(self) -> None:
+        """Close the GitLab client's connections."""
         self.client.close()
 
     @staticmethod
     def _check_status(response: httpx.Response) -> None:
+        """Raise an application error for an unsuccessful response."""
         if not response.is_success:
             raise RemoteRequestError(response.status_code)
 
     def _get(self, path: str) -> Any:
+        """Read a JSON resource and report when it is unavailable."""
         response = self.client.get(path)
         if response.status_code in {403, 404}:
             raise MergeRequestUnavailable(response.status_code)
@@ -93,30 +125,30 @@ class GitLabGateway:
 
     @staticmethod
     def _mr_path(project_id: int, iid: int) -> str:
+        """Build the API path for a merge request within its project."""
         return f"projects/{project_id}/merge_requests/{iid}"
 
     def project(self, project_id: int) -> Project:
+        """Read the project and confirm that GitLab returned the requested ID."""
         project = _ProjectResponse.model_validate(self._get(f"projects/{project_id}"))
         if project.id != project_id:
             raise ValueError("GitLab returned an unexpected project")
         return Project(project.id, project.path_with_namespace, project.namespace.id)
 
     def merge_request(self, project_id: int, iid: int) -> MergeRequest:
+        """Read the requested merge request and its current revision."""
         mr = _MergeRequestResponse.model_validate(self._get(self._mr_path(project_id, iid)))
         if mr.iid != iid or mr.target_project_id != project_id:
             raise ValueError("GitLab returned an unexpected merge request")
         return mr.to_domain()
 
-    def _discussions(self, project_id: int, iid: int) -> Iterator[dict[str, Any]]:
+    def _pages(self, path: str, **filters: str) -> Iterator[dict[str, Any]]:
+        """Read a paginated list while keeping all requests on the configured host."""
         page = "1"
         while page:
-            response = self.client.get(
-                f"{self._mr_path(project_id, iid)}/discussions",
-                params={"per_page": 100, "page": page},
-            )
+            response = self.client.get(path, params={"per_page": 100, "page": page, **filters})
             self._check_status(response)
-            discussions = response.json()
-            yield from discussions
+            yield from response.json()
             next_page = response.headers.get("X-Next-Page", "")
             if not next_page and "next" in response.links:
                 # GitLab.com can omit X-* pagination headers. Keep requests on the configured origin.
@@ -125,18 +157,41 @@ class GitLabGateway:
                 raise ValueError("Invalid GitLab pagination response")
             page = next_page
 
+    def member_project_ids(self) -> Iterator[int]:
+        """List active projects where the service account has membership."""
+        for project in self._pages("projects", membership="true", archived="false", simple="true"):
+            yield _ProjectListing.model_validate(project).id
+
+    def open_merge_request_iids(self, project_id: int) -> Iterator[int]:
+        """List open, non-draft merge requests for the selected project."""
+        try:
+            for entry in self._pages(f"projects/{project_id}/merge_requests", state="opened", scope="all"):
+                mr = _MergeRequestListing.model_validate(entry)
+                if mr.state == "opened" and not (mr.draft or mr.work_in_progress):
+                    yield mr.iid
+        except RemoteRequestError as error:
+            if error.status_code in {403, 404}:
+                raise MergeRequestUnavailable(error.status_code) from error
+            raise
+
     def published_markers(self, project_id: int, iid: int) -> set[str]:
+        """Find the saved markers in comments posted by the service account."""
         if self.user_id is None:
             self.user_id = int(self._get("user")["id"])
         return {
             match.group(1)
-            for discussion in self._discussions(project_id, iid)
+            for discussion in self._pages(f"{self._mr_path(project_id, iid)}/discussions")
             for note in discussion["notes"]
             if note["author"]["id"] == self.user_id
             for match in MARKER.finditer(note["body"])
         }
 
     def publish(self, project_id: int, iid: int, note: Note, marker: str) -> None:
+        """Post a marked comment and try to attach it to the changed line.
+
+        If GitLab rejects the inline position, post the comment on the merge
+        request itself.
+        """
         path = self._mr_path(project_id, iid)
         body = f"{note.body}\n\n<!-- reviewbuddy:{marker} -->"
         if note.position:
@@ -151,6 +206,7 @@ class GitLabGateway:
         self._check_status(self.client.post(f"{path}/notes", json={"body": body}))
 
     def approve(self, project_id: int, iid: int, head: str) -> bool:
+        """Request approval for the reviewed commit and report whether it was accepted."""
         response = self.client.post(f"{self._mr_path(project_id, iid)}/approve", json={"sha": head})
         if response.status_code in {400, 401, 403, 404, 405, 409, 422}:
             return False

@@ -1,3 +1,5 @@
+"""Test review decisions, publication retries, and webhook queueing."""
+
 import json
 import sqlite3
 import unittest
@@ -21,12 +23,15 @@ from reviewbuddy.infrastructure.sqlite import SqliteProjectMemoryRepository, Sql
 
 
 class ReviewTest(unittest.TestCase):
+    """Run reviews against a temporary database and fake external services."""
+
     def setUp(self):
+        """Create a review job, a changed file, and the services used by each test."""
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name)
         self.settings = Settings(
-            gitlab={"url": "https://gitlab.example.com"},
+            gitlab={"url": "https://gitlab.example.com", "mode": "webhook"},
             model={"provider": "openai", "id": "test"},
             review={"auto_approve": True},
             system_prompt="Review the patch.",
@@ -67,9 +72,11 @@ class ReviewTest(unittest.TestCase):
         )
 
     def clean_result(self):
+        """Have the fake engine return a completed review with no findings."""
         self.engine.review.return_value = ReviewResult(verdict="clean", summary="Clean.", findings=[])
 
     def test_clean_review_approves_the_reviewed_sha(self):
+        """Check that approval targets the exact commit reviewed."""
         self.clean_result()
         self.gitlab.approve.return_value = True
         self.reviewer.run(self.job)
@@ -77,6 +84,7 @@ class ReviewTest(unittest.TestCase):
         self.assertIn("Approved by ReviewBuddy.", self.gitlab.publish.call_args.args[2].body)
 
     def test_incomplete_diff_never_approves(self):
+        """Check that a partial patch produces a comment without approval."""
         self.clean_result()
         self.source.patch.return_value.limitations.append("Patch limit reached.")
         self.reviewer.run(self.job)
@@ -84,6 +92,7 @@ class ReviewTest(unittest.TestCase):
         self.assertIn("Review incomplete", self.gitlab.publish.call_args.args[2].body)
 
     def test_new_diff_with_same_head_is_stale(self):
+        """Check that a changed start commit blocks publication even when the head matches."""
         self.clean_result()
         retargeted = replace(self.mr, diff_refs=replace(self.refs, start_sha="3" * 40))
         self.gitlab.merge_request.side_effect = [self.mr, retargeted]
@@ -92,6 +101,7 @@ class ReviewTest(unittest.TestCase):
         self.gitlab.publish.assert_not_called()
 
     def test_resume_after_inline_thread_was_accepted(self):
+        """Resume a saved plan and skip the thread GitLab already accepted."""
         finding = Finding(
             severity="medium", path="old.conf", side="old", line=5, title="Removed fallback",
             explanation="Existing clients require the fallback.", remediation="Preserve the fallback.",
@@ -112,6 +122,7 @@ class ReviewTest(unittest.TestCase):
         self.gitlab.approve.assert_not_called()
 
     def test_equal_mr_iids_and_revisions_are_reviewed_separately(self):
+        """Check that matching merge request numbers and commits stay separate across projects."""
         self.clean_result()
         self.gitlab.approve.return_value = True
         self.reviewer.run(self.job)
@@ -135,6 +146,7 @@ class ReviewTest(unittest.TestCase):
         )
 
     def test_project_unavailable_to_service_account_is_not_reviewed(self):
+        """Check that missing project access stops the review before checkout."""
         self.gitlab.project.side_effect = MergeRequestUnavailable(404)
         self.reviewer.run(self.job)
         self.checkout.checkout.assert_not_called()
@@ -142,6 +154,7 @@ class ReviewTest(unittest.TestCase):
         self.gitlab.publish.assert_not_called()
 
     def test_failure_comment_includes_reason_and_is_reused_on_retry(self):
+        """Verify the failure explanation and check that retries avoid duplicate comments."""
         report_review_failure(self.gitlab, self.jobs, "test", self.job, "Git fetch failed.")
         project, iid, note, marker = self.gitlab.publish.call_args.args
         self.assertEqual((project, iid), (self.job.project_id, self.job.iid))
@@ -153,6 +166,7 @@ class ReviewTest(unittest.TestCase):
         self.gitlab.publish.assert_called_once()
 
     def test_failure_comment_is_skipped_for_superseded_head_or_completed_review(self):
+        """Skip failure comments once the revision changes or the review succeeds."""
         self.gitlab.merge_request.return_value = replace(self.mr, sha="3" * 40)
         report_review_failure(self.gitlab, self.jobs, "test", self.job, "Git fetch failed.")
         self.gitlab.publish.assert_not_called()
@@ -165,6 +179,7 @@ class ReviewTest(unittest.TestCase):
         self.gitlab.publish.assert_not_called()
 
     def test_webhook_keys_are_deduplicated_within_each_target_project(self):
+        """Check that webhook delivery keys are unique within each target project."""
         app = create_app(self.settings, self.secrets, self.path)
         headers = {
             "X-Gitlab-Event": "Merge Request Hook",
@@ -190,6 +205,7 @@ class ReviewTest(unittest.TestCase):
                 self.assertIsNone(app.state.jobs.claim(max_per_project=1))
 
     def test_legacy_queue_recovers_running_jobs_and_publication_plans(self):
+        """Import interrupted jobs and saved notes from the old database format."""
         legacy_path = self.path / "legacy.sqlite3"
         position = {
             "position_type": "text", **asdict(self.refs),
