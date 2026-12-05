@@ -249,6 +249,21 @@ class GitLabGateway:
             for match in MARKER.finditer(note["body"])
         }
 
+    def open_review_notes(self, project_id: int, iid: int) -> list[str]:
+        """Return bodies of unresolved ReviewBuddy notes on the merge request."""
+        if self.user_id is None:
+            self.user_id = int(self._get("user")["id"])
+        notes: list[str] = []
+        for discussion in self._pages(f"{self._mr_path(project_id, iid)}/discussions"):
+            for note in discussion["notes"]:
+                if note["author"]["id"] != self.user_id:
+                    continue
+                if note.get("resolved"):
+                    continue
+                if MARKER.search(note["body"]):
+                    notes.append(note["body"])
+        return notes
+
     def publish(self, project_id: int, iid: int, note: Note, marker: str) -> None:
         """Post a marked comment and try to attach it to the changed line.
 

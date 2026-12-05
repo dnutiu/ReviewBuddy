@@ -46,6 +46,10 @@ class MergeRequestGateway(Protocol):
         """Find the markers for review notes already published."""
         ...
 
+    def open_review_notes(self, project_id: int, iid: int) -> list[str]:
+        """Return bodies of unresolved ReviewBuddy notes on the merge request."""
+        ...
+
     def publish(self, project_id: int, iid: int, note: Note, marker: str) -> None:
         """Post a marked review note to a merge request."""
         ...

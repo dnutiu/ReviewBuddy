@@ -46,6 +46,7 @@ def gateway(project, merge_request):
     gateway.project.return_value = project
     gateway.merge_request.return_value = merge_request
     gateway.published_markers.return_value = set()
+    gateway.open_review_notes.return_value = []
     gateway.approve.return_value = True
     return gateway
 
@@ -252,6 +253,7 @@ def note_transport(gitlab_gateway, gateway, job):
 
         gitlab = gitlab_gateway(handle)
         gateway.published_markers.side_effect = gitlab.published_markers
+        gateway.open_review_notes.side_effect = gitlab.open_review_notes
         gateway.publish.side_effect = gitlab.publish
         clients.callback(gitlab.close)
 
@@ -551,6 +553,58 @@ def test_chunked_review_fails_immediately_when_diff_exceeds_ten_parts(
     reviewer.engine.review.assert_not_called()
 
 
+def test_open_thread_suppresses_duplicate_finding_on_subsequent_commit(
+    reviewer, gateway, merge_request, refs, job
+):
+    finding = Finding(
+        severity="high",
+        path="old.conf",
+        side="old",
+        line=5,
+        title="Removed fallback",
+        explanation="Existing clients require the fallback.",
+        remediation="Preserve the fallback.",
+    )
+    reviewer.engine.review.return_value = ReviewResult("findings", "", [finding])
+
+    # Commit 1 posts the finding thread.
+    reviewer.run(job)
+    first_finding_body = gateway.publish.call_args_list[1].args[2].body
+    assert "Removed fallback" in first_finding_body
+
+    # Commit 2 sees the finding thread still open (unresolved) on GitLab.
+    new_head = "9" * 40
+    next_refs = replace(refs, head_sha=new_head)
+    gateway.merge_request.return_value = replace(
+        merge_request, sha=new_head, diff_refs=next_refs
+    )
+    gateway.open_review_notes.return_value = [first_finding_body]
+    gateway.publish.reset_mock()
+
+    reviewer.run(replace(job, key="webhook-2", head=new_head))
+
+    # Only started + summary are posted; duplicate finding is skipped, and MR is not approved.
+    bodies = [call.args[2].body for call in gateway.publish.call_args_list]
+    assert len(bodies) == 2
+    assert "Review started" in bodies[0]
+    assert "1 actionable finding" in bodies[1]
+    gateway.approve.assert_not_called()
+
+    # Once the thread is resolved, a subsequent commit posts the finding again.
+    third_head = "a" * 40
+    gateway.merge_request.return_value = replace(
+        merge_request, sha=third_head, diff_refs=replace(refs, head_sha=third_head)
+    )
+    gateway.open_review_notes.return_value = []
+    gateway.publish.reset_mock()
+
+    reviewer.run(replace(job, key="webhook-3", head=third_head))
+
+    bodies = [call.args[2].body for call in gateway.publish.call_args_list]
+    assert len(bodies) == 3
+    assert "Removed fallback" in bodies[1]
+
+
 def test_failure_comment_is_skipped_for_completed_review(reviewer, gateway, job):
     reviewer.run(job)
     gateway.publish.reset_mock()
@@ -631,3 +685,55 @@ def test_chunked_review_fails_immediately_when_diff_exceeds_ten_parts(
 
     assert error.value.retryable is False
     reviewer.engine.review.assert_not_called()
+
+
+def test_open_thread_suppresses_duplicate_finding_on_subsequent_commit(
+    reviewer, gateway, merge_request, refs, job
+):
+    finding = Finding(
+        severity="high",
+        path="old.conf",
+        side="old",
+        line=5,
+        title="Removed fallback",
+        explanation="Existing clients require the fallback.",
+        remediation="Preserve the fallback.",
+    )
+    reviewer.engine.review.return_value = ReviewResult("findings", "", [finding])
+
+    # Commit 1 posts the finding thread.
+    reviewer.run(job)
+    first_finding_body = gateway.publish.call_args_list[1].args[2].body
+    assert "Removed fallback" in first_finding_body
+
+    # Commit 2 sees the finding thread still open (unresolved) on GitLab.
+    new_head = "9" * 40
+    next_refs = replace(refs, head_sha=new_head)
+    gateway.merge_request.return_value = replace(
+        merge_request, sha=new_head, diff_refs=next_refs
+    )
+    gateway.open_review_notes.return_value = [first_finding_body]
+    gateway.publish.reset_mock()
+
+    reviewer.run(replace(job, key="webhook-2", head=new_head))
+
+    # Only started + summary are posted; duplicate finding is skipped, and MR is not approved.
+    bodies = [call.args[2].body for call in gateway.publish.call_args_list]
+    assert len(bodies) == 2
+    assert "Review started" in bodies[0]
+    assert "1 actionable finding" in bodies[1]
+    gateway.approve.assert_not_called()
+
+    # Once the thread is resolved, a subsequent commit posts the finding again.
+    third_head = "a" * 40
+    gateway.merge_request.return_value = replace(
+        merge_request, sha=third_head, diff_refs=replace(refs, head_sha=third_head)
+    )
+    gateway.open_review_notes.return_value = []
+    gateway.publish.reset_mock()
+
+    reviewer.run(replace(job, key="webhook-3", head=third_head))
+
+    bodies = [call.args[2].body for call in gateway.publish.call_args_list]
+    assert len(bodies) == 3
+    assert "Removed fallback" in bodies[1]

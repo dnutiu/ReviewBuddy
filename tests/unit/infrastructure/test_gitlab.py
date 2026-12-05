@@ -126,6 +126,36 @@ def test_published_markers_only_count_notes_from_the_service_account(gitlab_gate
     assert sum(request.url.path.endswith("/user") for request in requests) == 1
 
 
+def test_open_review_notes_returns_only_unresolved_service_account_notes(
+    gitlab_gateway,
+):
+    marker_key = "b" * 64
+    open_body = (
+        f"**🔴 [HIGH]** Bug\n\n**Location** a.py\n\n<!-- reviewbuddy:{marker_key}:1 -->"
+    )
+    resolved_body = f"**🔴 [HIGH]** Fixed\n\n**Location** b.py\n\n<!-- reviewbuddy:{marker_key}:2 -->"
+    other_body = f"**🔴 [HIGH]** Other\n\n**Location** c.py\n\n<!-- reviewbuddy:{marker_key}:3 -->"
+
+    def respond(request):
+        if request.url.path.endswith("/user"):
+            return httpx.Response(200, json={"id": 10})
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "notes": [
+                        {"author": {"id": 10}, "resolved": False, "body": open_body},
+                        {"author": {"id": 10}, "resolved": True, "body": resolved_body},
+                        {"author": {"id": 20}, "resolved": False, "body": other_body},
+                        {"author": {"id": 10}, "resolved": False, "body": "Plain note"},
+                    ]
+                }
+            ],
+        )
+
+    assert gitlab_gateway(respond).open_review_notes(42, 3) == [open_body]
+
+
 @pytest.mark.parametrize(
     ("status", "side"), [(201, "old"), (201, "new"), (400, "new"), (422, "old")]
 )

@@ -23,6 +23,29 @@ SEVERITY_EMOJI: dict[Severity, str] = {
     "low": "💡",
 }
 
+_FINDING_HEADING = re.compile(
+    r"^\*\*[^*]*\[(?:CRITICAL|HIGH|MEDIUM|LOW)\]\*\*\s+(.+)$", re.IGNORECASE
+)
+_FINDING_LOCATION = re.compile(r"^\*\*Location\*\*\s+(.+)$")
+
+
+def finding_fingerprint(body: str) -> tuple[str, str] | None:
+    """Extract a normalized (path, title) key from a ReviewBuddy finding note."""
+    lines = body.splitlines()
+    if not lines:
+        return None
+    heading = _FINDING_HEADING.match(lines[0].strip())
+    if not heading:
+        return None
+    title = " ".join(heading.group(1).split()).casefold()
+    for line in lines[1:6]:
+        location = _FINDING_LOCATION.match(line.strip())
+        if location:
+            path = location.group(1).split(" · ", 1)[0].strip().casefold()
+            if path and title:
+                return (path, title)
+    return None
+
 
 @dataclass(frozen=True)
 class Note:

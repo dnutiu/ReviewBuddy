@@ -33,6 +33,7 @@ from .publication import (
     PublicationPlan,
     combine_chunk_publications,
     failure_note,
+    finding_fingerprint,
     plan_chunk_publication,
     plan_publication,
     started_note,
@@ -378,6 +379,16 @@ class ReviewMergeRequest:
         )
         return plan, total_findings
 
+    def _open_finding_fingerprints(
+        self, project_id: int, iid: int
+    ) -> set[tuple[str, str]]:
+        """Collect normalized (path, title) keys of unresolved ReviewBuddy findings."""
+        return {
+            fingerprint
+            for body in self.merge_requests.open_review_notes(project_id, iid)
+            if (fingerprint := finding_fingerprint(body)) is not None
+        }
+
     def _publish_notes(
         self,
         job: Job,
@@ -386,17 +397,23 @@ class ReviewMergeRequest:
         marker_prefix: str,
         notes: list[Note],
     ) -> bool:
-        """Post unpublished finding notes for a review or review part."""
+        """Post unpublished finding notes, skipping any already open in an unresolved thread."""
         if not notes:
             return True
         published = self.merge_requests.published_markers(job.project_id, job.iid)
+        open_fingerprints = self._open_finding_fingerprints(job.project_id, job.iid)
         for index, note in enumerate(notes, 1):
             marker = f"{marker_prefix}:{index}"
             if marker in published:
                 continue
+            fingerprint = finding_fingerprint(note.body)
+            if fingerprint is not None and fingerprint in open_fingerprints:
+                continue
             if not self._current(job, refs, target_branch):
                 return False
             self.merge_requests.publish(job.project_id, job.iid, note, marker)
+            if fingerprint is not None:
+                open_fingerprints.add(fingerprint)
         return True
 
     def _current(
@@ -417,16 +434,27 @@ class ReviewMergeRequest:
         """Post missing notes and optionally approve the current revision.
 
         Check the revision again before each write. Use existing note markers
-        to pick up where an earlier attempt left off.
+        to pick up where an earlier attempt left off, and skip findings that
+        already have an open ReviewBuddy thread on the merge request.
         """
         published = self.merge_requests.published_markers(job.project_id, job.iid)
+        open_fingerprints = (
+            self._open_finding_fingerprints(job.project_id, job.iid)
+            if plan.findings
+            else set()
+        )
         for index, note in enumerate(plan.findings, 1):
             marker = f"{key}:{index}"
             if marker in published:
                 continue
+            fingerprint = finding_fingerprint(note.body)
+            if fingerprint is not None and fingerprint in open_fingerprints:
+                continue
             if not self._current(job, refs, target_branch):
                 return False
             self.merge_requests.publish(job.project_id, job.iid, note, marker)
+            if fingerprint is not None:
+                open_fingerprints.add(fingerprint)
 
         marker = f"{key}:0"
         if marker in published:

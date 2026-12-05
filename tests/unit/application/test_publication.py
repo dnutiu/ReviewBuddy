@@ -4,6 +4,7 @@ import pytest
 
 from reviewbuddy.application.publication import (
     failure_note,
+    finding_fingerprint,
     plan_publication,
     started_note,
 )
@@ -186,3 +187,14 @@ def test_summary_includes_formatted_review_duration(refs, seconds, expected):
     )
 
     assert f"**Duration** {expected}" in plan.summary.splitlines()
+
+
+def test_finding_fingerprint_normalizes_path_and_title_and_ignores_non_findings(refs):
+    body = (
+        "**🔴 [HIGH]** Missing  Null Check\n\n"
+        "**Location** src/app.py · new line 42\n\n"
+        "**Impact** Crash."
+    )
+    assert finding_fingerprint(body) == ("src/app.py", "missing null check")
+    assert finding_fingerprint(started_note(refs).body) is None
+    assert finding_fingerprint(failure_note(refs.head_sha, "Error").body) is None
