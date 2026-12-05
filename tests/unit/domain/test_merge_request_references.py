@@ -1,6 +1,9 @@
 """Verify merge request discovery from GitLab descriptions."""
 
-from reviewbuddy.domain.compatibility import MergeRequestReference, linked_merge_requests
+from reviewbuddy.domain.compatibility import (
+    MergeRequestReference,
+    linked_merge_requests,
+)
 
 
 GITLAB_URL = "https://gitlab.example.test"

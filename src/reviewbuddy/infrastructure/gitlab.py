@@ -162,7 +162,9 @@ class GitLabGateway:
             ):
                 if note["body"] != body:
                     self._check_status(
-                        self.client.put(f"{path}/{int(note['id'])}", json={"body": body})
+                        self.client.put(
+                            f"{path}/{int(note['id'])}", json={"body": body}
+                        )
                     )
                 return
         self._check_status(self.client.post(path, json={"body": body}))

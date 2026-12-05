@@ -23,6 +23,9 @@ sh verification/tla/check.sh /path/to/tla2tools.jar
 and unique finding keys. Examples exercise a renamed file, an invalid side,
 a file-level finding, and the 20-finding limit. Normalized titles are inputs to
 the model, and a Boolean represents the presence of patch limitations.
+The compatibility policy checks symmetric project sharing through a common
+configured group, two verified citations from distinct MRs per finding, and the
+advisory verdict. Reference resolution and source reads are inputs to the model.
 
 ## TLA+
 
@@ -33,7 +36,9 @@ the model, and a Boolean represents the presence of patch limitations.
   configuration exercises the per-project limit and retry delay, while the
   other allows two claims per project to exercise the global and per-MR
   limits independently. The liveness run uses two competing deliveries for the same
-  merge request and the production limit of six attempts per phase. It assumes
+  merge request and the production limit of six attempts per phase. One job
+  represents a compatibility poll that coalesces queued and running refreshes
+  and shares capacity and the MR lock with individual reviews. It assumes
   fair claims for repeatedly eligible jobs, eventual resolution of submitted
   work and orphaned children, and elapsed retry delays.
 - `ReviewPublication` models one saved plan for a diff identified by target
@@ -47,6 +52,14 @@ the model, and a Boolean represents the presence of patch limitations.
   check, and a timed-out POST can land after a retry's marker read. The Python
   integration suite replays both sequences with the GitLab HTTP adapter and
   a simulated server.
+- `CompatibilityPublication` models an owner with one permitted companion and
+  one denied companion, a companion revision change, and link removal. It checks
+  that active reports are saved after validation and that published evidence stays
+  within the configured project group. The marker read, GitLab write, and reply
+  are separate actions. `StaleCompatibilityReport.cfg` and
+  `DuplicateCompatibilityMarker.cfg` exercise a companion push after the final
+  check and a late first POST after a retry's marker read. The Python suite
+  replays both sequences and checks that a subsequent refresh uses the new head.
 
 Lean proves properties of the policy model. TLC checks the configured finite
 workflow models, under the stated assumptions. The Python tests check

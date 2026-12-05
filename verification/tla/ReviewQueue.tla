@@ -7,6 +7,7 @@ CONSTANTS Jobs, MaxAttempts, MaxRestarts, WorkerSlots, ProjectLimit
 Project(j) == IF j = "otherProject" THEN 2 ELSE 1
 MergeRequest(j) == <<Project(j), IF j = "otherMR" THEN 2 ELSE 1>>
 Projects == {Project(j) : j \in Jobs}
+CompatibilityPoll == "compatibilityPoll"
 
 VARIABLES rows, holders, orphans, restarts
 vars == <<rows, holders, orphans, restarts>>
@@ -21,8 +22,15 @@ Init ==
     /\ restarts = 0
 
 Enqueue(j, retryFailed) ==
+    /\ j # CompatibilityPoll
     /\ rows[j].state = "absent" \/ (retryFailed /\ rows[j].state = "failed")
     /\ rows' = [rows EXCEPT ![j] = NewJob]
+    /\ UNCHANGED <<holders, orphans, restarts>>
+
+EnqueueCompatibilityPoll ==
+    /\ CompatibilityPoll \in Jobs
+    /\ rows[CompatibilityPoll].state \in {"absent", "done", "failed"}
+    /\ rows' = [rows EXCEPT ![CompatibilityPoll] = NewJob]
     /\ UNCHANGED <<holders, orphans, restarts>>
 
 Claim(j) ==
@@ -83,7 +91,7 @@ ExitOrphan(j) ==
     /\ UNCHANGED <<rows, restarts>>
 
 Next ==
-    \/ Restart
+    \/ Restart \/ EnqueueCompatibilityPoll
     \/ \E j \in Jobs :
         \/ Enqueue(j, FALSE) \/ Enqueue(j, TRUE)
         \/ Claim(j) \/ StartChild(j) \/ FailToStart(j)

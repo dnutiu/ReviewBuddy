@@ -90,7 +90,11 @@ class ReviewTask:
                 return
             owner = (job.project_id, job.iid)
             checkout = GitCheckout(
-                self.data_dir / "repositories", self.origin, url, token, config,
+                self.data_dir / "repositories",
+                self.origin,
+                url,
+                token,
+                config,
                 compatibility_owner=owner if job.compatibility else None,
             )
             engine = AgnoReviewEngine(

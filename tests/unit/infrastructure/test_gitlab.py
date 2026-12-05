@@ -234,3 +234,32 @@ def test_compatibility_upsert_updates_only_the_bot_note(gitlab_gateway):
     assert [method for method, _ in writes] == ["POST", "PUT"]
     assert notes[0]["body"].startswith("Impostor")
     assert notes[1]["body"] == f"New report\n\n{marker}"
+
+
+def test_compatibility_retry_can_duplicate_a_marker_after_a_late_post(gitlab_gateway):
+    pending = []
+    notes = []
+
+    def respond(request):
+        if request.url.path == "/api/v4/user":
+            return httpx.Response(200, json={"id": 7})
+        if request.method == "GET":
+            return httpx.Response(200, json=notes)
+
+        assert request.method == "POST"
+        note = {"author": {"id": 7}, **json.loads(request.content)}
+        if not pending:
+            pending.append({"id": 1, **note})
+            raise httpx.ReadTimeout("GitLab has not replied", request=request)
+        notes.extend([pending.pop(), {"id": 2, **note}])
+        return httpx.Response(201)
+
+    gateway = gitlab_gateway(respond)
+    with pytest.raises(httpx.ReadTimeout):
+        gateway.upsert_compatibility_note(42, 3, "Initial report")
+    gateway.upsert_compatibility_note(42, 3, "Initial report")
+
+    assert [note["id"] for note in notes] == [1, 2]
+    assert all(
+        note["body"].endswith("<!-- reviewbuddy-compatibility -->") for note in notes
+    )

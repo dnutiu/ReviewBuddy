@@ -216,9 +216,7 @@ class SqliteReviewRepository(
                 ((*owner, *member) for member in members),
             )
 
-    def compatibility_report(
-        self, owner: MergeRequestId
-    ) -> CompatibilityReport | None:
+    def compatibility_report(self, owner: MergeRequestId) -> CompatibilityReport | None:
         with self._connect() as db:
             row = db.execute(
                 """

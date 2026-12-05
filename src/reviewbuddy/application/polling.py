@@ -24,7 +24,9 @@ def poll_once(
 ) -> int:
     """Queue each ready diff once, including across polling service restarts."""
     queued = 0
-    owners = set(compatibility.active_compatibility_owners()) if compatibility else set()
+    owners = (
+        set(compatibility.active_compatibility_owners()) if compatibility else set()
+    )
     for project_id in project_ids or source.member_project_ids():
         if stop.is_set():
             return queued

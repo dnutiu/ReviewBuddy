@@ -18,10 +18,11 @@ check() {
 }
 
 expect_counterexample() {
-    config=$1
-    invariant=$2
+    module=$1
+    config=$2
+    invariant=$3
     status=0
-    check ReviewPublication "$config" > "$work/$config.log" 2>&1 || status=$?
+    check "$module" "$config" > "$work/$config.log" 2>&1 || status=$?
     cat "$work/$config.log"
     if [ "$status" -ne 12 ] || ! grep -Fxq "Error: Invariant $invariant is violated." "$work/$config.log"; then
         printf 'Expected TLC exit 12 for invariant %s, got exit %s.\n' "$invariant" "$status" >&2
@@ -33,5 +34,8 @@ check ReviewQueue ReviewQueue
 check ReviewQueue QueueGlobalLimit
 check ReviewQueue QueueProgress
 check ReviewPublication ReviewPublication
-expect_counterexample StaleSummary SummaryOnCurrentRevision
-expect_counterexample DuplicateMarker UniqueMarkers
+check CompatibilityPublication CompatibilityPublication
+expect_counterexample ReviewPublication StaleSummary SummaryOnCurrentRevision
+expect_counterexample ReviewPublication DuplicateMarker UniqueMarkers
+expect_counterexample CompatibilityPublication StaleCompatibilityReport CurrentAtAcceptance
+expect_counterexample CompatibilityPublication DuplicateCompatibilityMarker UniqueCompatibilityMarker

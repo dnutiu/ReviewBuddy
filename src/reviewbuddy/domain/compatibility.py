@@ -43,9 +43,7 @@ class MergeRequestReference:
         path = self.path.casefold()
         if "/" not in path:
             path = f"{owner_path.rsplit('/', 1)[0]}/{path}"
-        return MergeRequestReference(
-            None if path == owner_path else path, self.iid
-        )
+        return MergeRequestReference(None if path == owner_path else path, self.iid)
 
 
 def _url_reference(value: str, instance: SplitResult) -> re.Match[str] | None:
@@ -82,7 +80,9 @@ def linked_merge_requests(
         if match:
             path = match["path"]
             iid = int(match["iid"])
-            references.add(MergeRequestReference(path.casefold() if path else None, iid))
+            references.add(
+                MergeRequestReference(path.casefold() if path else None, iid)
+            )
     return references
 
 

@@ -58,6 +58,34 @@ def test_concurrent_claims_never_run_two_revisions_of_the_same_merge_request(
     assert jobs.claim(max_per_project=2) == Job("second", 10, 1, "3" * 40, 1)
 
 
+def test_compatibility_poll_coalesces_and_shares_the_mr_lock(jobs, refs):
+    owner = (10, 1)
+    jobs.enqueue("regular", *owner, refs.head_sha)
+    regular = jobs.claim(max_per_project=2)
+    start = Barrier(2)
+
+    def queue_poll():
+        start.wait(timeout=5)
+        return jobs.queue_compatibility_scan(owner)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        scans = [pool.submit(queue_poll) for _ in range(2)]
+        assert sorted(scan.result(timeout=10) for scan in scans) == [False, True]
+
+    assert jobs.claim(max_per_project=2) is None
+    jobs.finish(regular)
+    compatibility = jobs.claim(max_per_project=2)
+    assert compatibility.compatibility
+    assert (compatibility.project_id, compatibility.iid) == owner
+    assert not jobs.queue_compatibility_scan(owner)
+
+    jobs.enqueue("next-regular", *owner, refs.head_sha)
+    assert jobs.claim(max_per_project=2) is None
+    jobs.finish(compatibility)
+    assert jobs.queue_compatibility_scan(owner)
+    assert jobs.claim(max_per_project=2).key == "next-regular"
+
+
 def test_claim_only_retries_after_the_delay(jobs, refs, monkeypatch):
     now = 100
     monkeypatch.setattr(

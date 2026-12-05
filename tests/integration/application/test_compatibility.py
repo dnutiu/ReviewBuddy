@@ -13,7 +13,11 @@ from starlette.testclient import TestClient
 from reviewbuddy.application.compatibility import ReviewCompatibility
 from reviewbuddy.application.polling import poll_once
 from reviewbuddy.application.ports import RemoteRequestError, ReviewFailure
-from reviewbuddy.domain.compatibility import CompatibilityResult
+from reviewbuddy.domain.compatibility import (
+    CompatibilityFinding,
+    CompatibilityResult,
+    Evidence,
+)
 from reviewbuddy.domain.merge_requests import DiffRefs, Project
 from reviewbuddy.infrastructure import agno, git as git_adapter
 from reviewbuddy.infrastructure.agno import CompatibilityResponse
@@ -68,9 +72,7 @@ def group(tmp_path, merge_request, make_settings, monkeypatch):
         (path / "contract.txt").write_text(text)
         head = commit(path, "Change")
         git(path, "update-ref", f"refs/merge-requests/{iid}/head", head)
-        description = (
-            f"Works with the [backend changes]({GITLAB_URL}/org/backend/-/merge_requests/7)."
-        )
+        description = f"Works with the [backend changes]({GITLAB_URL}/org/backend/-/merge_requests/7)."
         requests[project_id, iid] = replace(
             merge_request,
             iid=iid,
@@ -218,6 +220,29 @@ def test_review_reports_clean_and_limited_coverage(group, max_files, status):
     assert f"**{status}**" in gateway.upsert_compatibility_note.call_args.args[-1]
 
 
+@pytest.mark.parametrize(
+    "evidence",
+    [Evidence(1, "head", "contract.txt", 1), Evidence(2, "head", "missing.txt", 1)],
+)
+def test_report_requires_verified_evidence_from_two_mrs(group, evidence):
+    gateway, _, _, _, _ = group
+    engine = Mock()
+    finding = CompatibilityFinding(
+        "Unverified mismatch",
+        "The caller reads an undefined user ID.",
+        "Use the same payload key.",
+        [Evidence(1, "head", "contract.txt", 1), evidence],
+    )
+    engine.review_compatibility.return_value = CompatibilityResult([finding], False)
+
+    workflow(group, engine).run(OWNER)
+
+    body = gateway.upsert_compatibility_note.call_args.args[-1]
+    assert "**Incomplete**" in body
+    assert "could not be verified against both revisions" in body
+    assert "Unverified mismatch" not in body
+
+
 def test_denied_companion_is_not_fetched_or_sent_to_the_model(group):
     gateway, _, repository, _, _ = group
     engine = Mock()
@@ -278,6 +303,41 @@ def test_changed_group_discards_stale_results_and_retries_publication(group):
     runner.run(OWNER)
     assert "inactive" in gateway.upsert_compatibility_note.call_args.args[-1]
     assert not recovered.compatibility_owners(COMPANION)
+
+
+def test_refresh_replaces_a_report_after_a_companion_push_during_publication(
+    group, tmp_path
+):
+    gateway, requests, _, _, _ = group
+    engine = Mock()
+    engine.review_compatibility.return_value = CompatibilityResult([], False)
+    runner = workflow(group, engine)
+    old_head = requests[COMPANION].sha
+
+    def push_during_first_write(*args):
+        remote = tmp_path / "84"
+        (remote / "contract.txt").write_text("return { userId: user.id };\n")
+        head = commit(remote, "Fix the contract before GitLab accepts the note")
+        git(remote, "update-ref", "refs/merge-requests/7/head", head)
+        old = requests[COMPANION]
+        requests[COMPANION] = replace(
+            old, sha=head, diff_refs=replace(old.diff_refs, head_sha=head)
+        )
+
+    gateway.upsert_compatibility_note.side_effect = push_during_first_write
+    runner.run(OWNER)
+    first_report = gateway.upsert_compatibility_note.call_args.args[-1]
+    new_head = requests[COMPANION].sha
+    assert old_head in first_report
+    assert new_head not in first_report
+
+    gateway.upsert_compatibility_note.side_effect = None
+    runner.run(OWNER)
+    assert engine.review_compatibility.call_count == 2
+    latest = gateway.upsert_compatibility_note.call_args.args
+    assert latest[:2] == OWNER
+    assert new_head in latest[-1]
+    assert old_head not in latest[-1]
 
 
 def test_failure_report_allows_next_refresh_to_review_the_same_revision(group):
