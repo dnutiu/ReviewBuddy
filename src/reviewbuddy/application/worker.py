@@ -4,6 +4,7 @@ import logging
 import threading
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, BrokenExecutor, Executor, Future, wait
+from dataclasses import dataclass
 
 from .repositories import Job, ReviewJobRepository
 
@@ -11,25 +12,44 @@ from .repositories import Job, ReviewJobRepository
 logger = logging.getLogger(__name__)
 
 
-def _complete(jobs: ReviewJobRepository, job: Job, reason: str | None) -> None:
+@dataclass(frozen=True)
+class JobFailure:
+    """Carry a failure reason and whether the job should be retried."""
+
+    reason: str
+    retryable: bool = True
+
+
+TaskResult = str | JobFailure | None
+
+
+def _complete(jobs: ReviewJobRepository, job: Job, result: TaskResult) -> None:
     """Record success, schedule a retry, or queue a final failure comment."""
-    if reason is None:
+    if result is None:
         if job.failure_reason is None:
             jobs.finish(job)
         else:
             jobs.fail(job, None)
         return
 
-    if job.attempts < 6:
+    if isinstance(result, JobFailure):
+        reason, retryable = result.reason, result.retryable
+    else:
+        reason, retryable = result, True
+
+    if retryable and job.attempts < 6:
         jobs.fail(job, 5 * 2 ** (job.attempts - 1))
         outcome = "will be retried"
+        log = logger.warning
     elif job.failure_reason is None:
         jobs.queue_failure_comment(job, reason)
         outcome = "failed, comment queued"
+        log = logger.error
     else:
         jobs.fail(job, None)
         outcome = "failure comment could not be posted"
-    logger.warning(
+        log = logger.error
+    log(
         "Project %s MR !%s at %.12s attempt %s %s. %s",
         job.project_id,
         job.iid,
@@ -41,7 +61,7 @@ def _complete(jobs: ReviewJobRepository, job: Job, reason: str | None) -> None:
 
 
 def work(
-    run_job: Callable[[Job], str | None],
+    run_job: Callable[[Job], TaskResult],
     jobs: ReviewJobRepository,
     stop: threading.Event,
     *,
@@ -55,7 +75,7 @@ def work(
     finish tracking submitted jobs when the service stops.
     """
     pool = make_pool()
-    pending: dict[Future[str | None], Job] = {}
+    pending: dict[Future[TaskResult], Job] = {}
     broken = False
     try:
         while pending or not stop.is_set():

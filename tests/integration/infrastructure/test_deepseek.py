@@ -75,6 +75,7 @@ def test_deepseek_reviews_with_json_output_and_tool_calls(
         assert request.extensions["timeout"]["read"] == 45
         body = json.loads(request.content)
         assert body["model"] == model_id
+        assert body["max_tokens"] == 393_216
         assert body["reasoning_effort"] == "high"
         assert body["thinking"] == {"type": "enabled"}
         assert body["response_format"] == {"type": "json_object"}

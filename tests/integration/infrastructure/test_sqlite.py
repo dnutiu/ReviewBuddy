@@ -19,12 +19,12 @@ from reviewbuddy.infrastructure.sqlite import (
 
 def test_claim_enforces_project_capacity_and_merge_request_exclusion(jobs, refs):
     jobs.enqueue("first", 10, 1, refs.head_sha)
+    first = jobs.claim(max_per_project=2)
     jobs.enqueue("same-mr", 10, 1, "3" * 40)
     jobs.enqueue("second", 10, 2, refs.head_sha)
     jobs.enqueue("third", 10, 3, refs.head_sha)
     jobs.enqueue("other-project", 20, 1, refs.head_sha)
 
-    first = jobs.claim(max_per_project=2)
     second = jobs.claim(max_per_project=2)
     other = jobs.claim(max_per_project=2)
     assert (first.key, second.key, other.key) == ("first", "second", "other-project")
@@ -40,7 +40,12 @@ def test_concurrent_claims_never_run_two_revisions_of_the_same_merge_request(
     jobs, refs
 ):
     jobs.enqueue("first", 10, 1, refs.head_sha)
+    first = jobs.claim(max_per_project=2)
+    assert first == Job("first", 10, 1, refs.head_sha, 1)
     jobs.enqueue("second", 10, 1, "3" * 40)
+    assert jobs.claim(max_per_project=2) is None
+
+    jobs.finish(first)
     start = Barrier(2)
 
     def claim():
@@ -53,9 +58,52 @@ def test_concurrent_claims_never_run_two_revisions_of_the_same_merge_request(
             job for future in claims if (job := future.result(timeout=10)) is not None
         ]
 
-    assert active == [Job("first", 10, 1, refs.head_sha, 1)]
-    jobs.finish(active[0])
-    assert jobs.claim(max_per_project=2) == Job("second", 10, 1, "3" * 40, 1)
+    assert active == [Job("second", 10, 1, "3" * 40, 1)]
+
+
+def test_enqueue_supersedes_older_queued_jobs_for_the_same_merge_request(jobs, refs):
+    jobs.enqueue("rev-1", 10, 1, refs.head_sha)
+    jobs.enqueue("compatibility:hook:1", 10, 1, refs.head_sha)
+    jobs.enqueue("other-mr", 10, 2, refs.head_sha)
+    jobs.enqueue("rev-2", 10, 1, "3" * 40)
+    jobs.enqueue("rev-3", 10, 1, "5" * 40)
+
+    claimed = []
+    while (job := jobs.claim(max_per_project=5)) is not None:
+        claimed.append(job)
+        jobs.finish(job)
+
+    assert [job.key for job in claimed] == [
+        "compatibility:hook:1",
+        "other-mr",
+        "rev-3",
+    ]
+
+
+def test_superseded_running_job_does_not_retry_or_queue_failure_comment(jobs, refs):
+    jobs.enqueue("rev-1", 10, 1, refs.head_sha)
+    running = jobs.claim(max_per_project=2)
+    jobs.enqueue("rev-2", 10, 1, "3" * 40)
+
+    jobs.fail(running, 5)
+    assert jobs.claim(max_per_project=2) == Job("rev-2", 10, 1, "3" * 40, 1)
+
+    jobs.enqueue("rev-3", 10, 1, "5" * 40)
+    jobs.queue_failure_comment(Job("rev-2", 10, 1, "3" * 40, 6), "Stale failure")
+    assert jobs.claim(max_per_project=2) == Job("rev-3", 10, 1, "5" * 40, 1)
+
+
+def test_restart_supersedes_older_queued_revisions(tmp_path, refs):
+    path = tmp_path / "restart.sqlite3"
+    repo = SqliteReviewRepository(path)
+    repo.enqueue("rev-1", 10, 1, refs.head_sha)
+    repo.claim(max_per_project=2)
+    repo.enqueue("rev-2", 10, 1, "3" * 40)
+
+    reopened = SqliteReviewRepository(path)
+
+    assert reopened.claim(max_per_project=2) == Job("rev-2", 10, 1, "3" * 40, 1)
+    assert reopened.claim(max_per_project=2) is None
 
 
 def test_compatibility_poll_coalesces_and_shares_the_mr_lock(jobs, refs):

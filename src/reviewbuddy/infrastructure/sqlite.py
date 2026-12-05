@@ -76,6 +76,18 @@ class SqliteReviewRepository(
             if "failure_reason" not in columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN failure_reason TEXT")
             db.execute("UPDATE jobs SET state = 'queued' WHERE state = 'running'")
+            db.execute("""
+                UPDATE jobs SET state = 'done'
+                WHERE state = 'queued'
+                  AND key NOT LIKE 'compatibility:%'
+                  AND EXISTS (
+                    SELECT 1 FROM jobs AS newer
+                    WHERE newer.project_id = jobs.project_id
+                      AND newer.iid = jobs.iid
+                      AND newer.key NOT LIKE 'compatibility:%'
+                      AND newer.rowid > jobs.rowid
+                  )
+            """)
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -107,6 +119,26 @@ class SqliteReviewRepository(
                 SELECT key, plan, done FROM legacy.reviews
                 """)
 
+    def _has_newer_review_job(self, db: sqlite3.Connection, job: Job) -> bool:
+        """Check whether a newer regular review job exists for the same MR."""
+        if job.compatibility:
+            return False
+        row = db.execute(
+            """
+            SELECT 1 FROM jobs AS current
+            JOIN jobs AS newer
+              ON newer.project_id = current.project_id
+             AND newer.iid = current.iid
+            WHERE current.project_id = ?
+              AND current.key = ?
+              AND newer.key NOT LIKE 'compatibility:%'
+              AND newer.rowid > current.rowid
+            LIMIT 1
+            """,
+            (job.project_id, job.key),
+        ).fetchone()
+        return row is not None
+
     def enqueue(
         self,
         key: str,
@@ -116,7 +148,7 @@ class SqliteReviewRepository(
         *,
         retry_failed: bool = True,
     ) -> bool:
-        """Queue a new delivery and retry a failed delivery when requested."""
+        """Queue a new delivery, retry when requested, and supersede older queued jobs."""
         with self._connect() as db:
             row = db.execute(
                 """
@@ -127,7 +159,26 @@ class SqliteReviewRepository(
                 """,
                 (key, project_id, iid, head, time.time(), retry_failed),
             )
-            return row.rowcount > 0
+            queued = row.rowcount > 0
+            if queued and not key.startswith("compatibility:"):
+                current = db.execute(
+                    "SELECT rowid FROM jobs WHERE project_id = ? AND key = ?",
+                    (project_id, key),
+                ).fetchone()
+                if current is not None:
+                    db.execute(
+                        """
+                        UPDATE jobs SET state = 'done'
+                        WHERE project_id = ?
+                          AND iid = ?
+                          AND state = 'queued'
+                          AND key != ?
+                          AND key NOT LIKE 'compatibility:%'
+                          AND rowid < ?
+                        """,
+                        (project_id, iid, key, current[0]),
+                    )
+            return queued
 
     def claim(self, *, max_per_project: int) -> Job | None:
         """Mark the next eligible job as running and count the attempt.
@@ -248,9 +299,15 @@ class SqliteReviewRepository(
             )
 
     def fail(self, job: Job, retry_delay_seconds: int | None) -> None:
-        """Mark a job as failed or make it available again after a delay."""
-        state = "failed" if retry_delay_seconds is None else "queued"
+        """Mark a job as failed, supersede it if a newer revision exists, or schedule a retry."""
         with self._connect() as db:
+            if retry_delay_seconds is not None and self._has_newer_review_job(db, job):
+                db.execute(
+                    "UPDATE jobs SET state = 'done' WHERE project_id = ? AND key = ?",
+                    (job.project_id, job.key),
+                )
+                return
+            state = "failed" if retry_delay_seconds is None else "queued"
             db.execute(
                 "UPDATE jobs SET state = ?, available_at = ? WHERE project_id = ? AND key = ?",
                 (
@@ -262,8 +319,14 @@ class SqliteReviewRepository(
             )
 
     def queue_failure_comment(self, job: Job, reason: str) -> None:
-        """Reuse the job entry to post a failure comment with fresh attempts."""
+        """Reuse the job entry to post a failure comment unless superseded."""
         with self._connect() as db:
+            if self._has_newer_review_job(db, job):
+                db.execute(
+                    "UPDATE jobs SET state = 'done' WHERE project_id = ? AND key = ?",
+                    (job.project_id, job.key),
+                )
+                return
             db.execute(
                 """
                 UPDATE jobs SET state = 'queued', attempts = 0, available_at = ?, failure_reason = ?

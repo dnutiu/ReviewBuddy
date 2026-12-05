@@ -43,11 +43,13 @@ class Options(BaseModel):
 
 
 class ModelConfig(Options):
-    """Choose the review model and set its reasoning level and timeout."""
+    """Choose the review model and set its reasoning level, token limits, and timeout."""
 
     provider: ModelProvider
     id: str = Field(min_length=1)
     reasoning_effort: Literal["low", "medium", "high"] | None = None
+    context_tokens: PositiveInt | None = None
+    max_output_tokens: PositiveInt | None = None
     timeout_seconds: float = Field(default=90, gt=0, le=300)
 
 

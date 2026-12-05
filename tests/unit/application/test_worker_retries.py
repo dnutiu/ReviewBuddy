@@ -1,11 +1,12 @@
 """Verify retry and terminal failure decisions before they reach the queue."""
 
+import logging
 from unittest.mock import Mock
 
 import pytest
 
 from reviewbuddy.application.repositories import Job, ReviewJobRepository
-from reviewbuddy.application.worker import _complete
+from reviewbuddy.application.worker import JobFailure, _complete
 
 
 @pytest.fixture
@@ -24,13 +25,33 @@ def test_retry_delay_grows_for_failed_reviews(jobs, refs, attempts, delay):
     jobs.queue_failure_comment.assert_not_called()
 
 
-def test_exhausted_review_attempts_queue_a_failure_comment(jobs, refs):
+def test_exhausted_review_attempts_queue_a_failure_comment(jobs, refs, caplog):
     job = Job("delivery", 42, 3, refs.head_sha, 6)
 
-    _complete(jobs, job, "Git fetch failed")
+    with caplog.at_level(logging.ERROR):
+        _complete(jobs, job, "Git fetch failed")
 
     jobs.queue_failure_comment.assert_called_once_with(job, "Git fetch failed")
     jobs.fail.assert_not_called()
+    assert any(
+        record.levelno == logging.ERROR and "Git fetch failed" in record.message
+        for record in caplog.records
+    )
+
+
+def test_non_retryable_failure_immediately_queues_a_failure_comment(jobs, refs, caplog):
+    job = Job("delivery", 42, 3, refs.head_sha, 1)
+    reason = "Diff too large for the configured model context."
+
+    with caplog.at_level(logging.ERROR):
+        _complete(jobs, job, JobFailure(reason, retryable=False))
+
+    jobs.queue_failure_comment.assert_called_once_with(job, reason)
+    jobs.fail.assert_not_called()
+    assert any(
+        record.levelno == logging.ERROR and reason in record.message
+        for record in caplog.records
+    )
 
 
 @pytest.mark.parametrize("reason", [None, "GitLab is unavailable"])

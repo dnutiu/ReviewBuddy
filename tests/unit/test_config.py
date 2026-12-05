@@ -47,6 +47,43 @@ def test_compose_can_override_the_model_provider_and_id(
     assert settings.model.id == model_id
 
 
+def test_model_token_limits_can_be_configured_and_overridden(tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        """\
+model:
+  provider: deepseek
+  id: deepseek-v4-pro
+  context_tokens: 1000000
+  max_output_tokens: 393216
+gitlab:
+  url: https://gitlab.example.test
+system_prompt: Review the patch.
+instructions:
+  - Read changed code.
+"""
+    )
+    monkeypatch.setenv("REVIEWBUDDY_CONFIG", str(path))
+
+    loaded = Settings()
+    assert loaded.model.context_tokens == 1_000_000
+    assert loaded.model.max_output_tokens == 393_216
+
+    monkeypatch.setenv("MODEL__CONTEXT_TOKENS", "256000")
+    monkeypatch.setenv("MODEL__MAX_OUTPUT_TOKENS", "32000")
+
+    overridden = Settings()
+    assert overridden.model.context_tokens == 256_000
+    assert overridden.model.max_output_tokens == 32_000
+
+
+@pytest.mark.parametrize("field", ["context_tokens", "max_output_tokens"])
+@pytest.mark.parametrize("invalid", [0, -1])
+def test_model_token_limits_reject_non_positive_values(make_settings, field, invalid):
+    with pytest.raises(ValidationError):
+        make_settings(model={field: invalid})
+
+
 def test_repository_retention_can_be_overridden(compose_config, monkeypatch):
     assert compose_config.review.repository_retention_days == 30
     monkeypatch.setenv("REVIEW__REPOSITORY_RETENTION_DAYS", "45")

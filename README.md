@@ -51,6 +51,11 @@ MRs !2 and !3 contain intentional defects and passed GitLab CI.
 Replace the `model` section in `configuration.yaml` with one of the examples
 below. Set the provider's environment variables in `.env` for Docker Compose
 or in the service environment for a local run. `timeout_seconds` defaults to 90.
+All providers accept optional `context_tokens` and `max_output_tokens` settings
+in `configuration.yaml` (or `MODEL__CONTEXT_TOKENS` / `MODEL__MAX_OUTPUT_TOKENS`
+in the environment). When `context_tokens` is set, ReviewBuddy passes it as
+`num_ctx` for Ollama and rejects diffs whose prompt exceeds the configured
+context window immediately with a `Diff too large` failure comment on the MR.
 Choose a model that supports function calling so ReviewBuddy can read files
 from the merge request.
 
@@ -99,14 +104,19 @@ model:
 
 Set `DEEPSEEK_API_KEY` to use `deepseek-flash` or `deepseek-v4-pro`.
 DeepSeek treats `medium` as `high`, which is also its default effort.
+By default, ReviewBuddy configures DeepSeek with `context_tokens: 1000000` (1M)
+and `max_output_tokens: 393216` (384K API maximum for `deepseek-v4-pro`);
+override either value in `configuration.yaml` if using a model with lower limits.
 [DeepSeek model IDs](https://api-docs.deepseek.com/) and
 [thinking effort](https://api-docs.deepseek.com/guides/thinking_mode/)
 
 ```yaml
 model:
   provider: deepseek
-  id: deepseek-flash
+  id: deepseek-v4-pro
   reasoning_effort: high
+  context_tokens: 1000000
+  max_output_tokens: 393216
 ```
 
 #### Ollama

@@ -76,7 +76,7 @@ def failure_note(head: str, reason: str) -> Note:
     """Explain which commit failed review and why."""
     return Note(
         "**⚠️ ReviewBuddy · Review failed**\n\n"
-        f"I couldn’t finish reviewing commit `{head[:12]}` after several attempts.\n\n"
+        f"I couldn’t finish reviewing commit `{head[:12]}`.\n\n"
         f"**Reason** {_safe_text(reason, 500)}"
     )
 

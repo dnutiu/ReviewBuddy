@@ -25,6 +25,11 @@ class MergeRequestUnavailable(RemoteRequestError):
 class ReviewFailure(RuntimeError):
     """Carry a safe explanation of a failed review for a GitLab comment."""
 
+    def __init__(self, message: str, *, retryable: bool = True):
+        """Store the safe failure message and whether the job should be retried."""
+        super().__init__(message)
+        self.retryable = retryable
+
 
 class MergeRequestGateway(Protocol):
     """Read projects and merge requests, and publish review results."""

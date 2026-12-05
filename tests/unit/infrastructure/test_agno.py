@@ -1,6 +1,7 @@
 """Verify how model context, structured output, and errors cross the adapter."""
 
 import json
+import logging
 from dataclasses import asdict, replace
 from types import SimpleNamespace
 from typing import get_args
@@ -11,6 +12,7 @@ from agno.exceptions import ModelAuthenticationError, ModelProviderError
 from agno.models.anthropic import Claude
 from agno.models.aws import AwsBedrock
 from agno.models.azure import AzureOpenAI
+from agno.models.deepseek import DeepSeek
 from agno.models.google import Gemini
 from agno.models.mistral import MistralChat
 from agno.models.ollama import Ollama
@@ -35,6 +37,7 @@ from reviewbuddy.infrastructure.agno import (
     FindingResponse,
     ReviewResponse,
     build_model,
+    effective_context_tokens,
 )
 
 
@@ -67,7 +70,13 @@ def test_model_factory_applies_provider_settings(
 def test_ollama_uses_the_configured_host_without_a_key(monkeypatch):
     monkeypatch.setenv("OLLAMA_HOST", "http://ollama:11434")
     monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
-    config = ModelConfig(provider="ollama", id="gpt-oss:20b", timeout_seconds=180)
+    config = ModelConfig(
+        provider="ollama",
+        id="gpt-oss:20b",
+        context_tokens=131_072,
+        max_output_tokens=16_000,
+        timeout_seconds=180,
+    )
 
     model = build_model(config, None)
 
@@ -76,7 +85,52 @@ def test_ollama_uses_the_configured_host_without_a_key(monkeypatch):
     assert model.host == "http://ollama:11434"
     assert model.timeout == 180
     assert model.api_key is None
+    assert model.options == {"num_predict": 16_000, "num_ctx": 131_072}
     assert model.supports_native_structured_outputs
+
+
+def test_deepseek_defaults_to_384k_output_and_1m_context():
+    config = ModelConfig(
+        provider="deepseek",
+        id="deepseek-v4-pro",
+        reasoning_effort="high",
+    )
+
+    model = build_model(config, "deepseek-key")
+
+    assert isinstance(model, DeepSeek)
+    assert model.max_tokens == 393_216
+    assert effective_context_tokens(config) == 1_000_000
+
+
+@pytest.mark.parametrize(
+    ("provider", "attr"),
+    [
+        ("openai", "max_output_tokens"),
+        ("anthropic", "max_tokens"),
+        ("google", "max_output_tokens"),
+        ("deepseek", "max_tokens"),
+        ("mistral", "max_tokens"),
+        ("xai", "max_completion_tokens"),
+        ("aws-bedrock", "max_tokens"),
+        ("openrouter", "max_tokens"),
+        ("azure-openai", "max_completion_tokens"),
+    ],
+)
+def test_all_providers_apply_configured_max_output_tokens(provider, attr, monkeypatch):
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com")
+    monkeypatch.setattr("reviewbuddy.infrastructure.agno.boto3.client", Mock())
+    config = ModelConfig(
+        provider=provider,
+        id="test-model",
+        context_tokens=200_000,
+        max_output_tokens=24_000,
+    )
+
+    model = build_model(config, "fake-key")
+
+    assert getattr(model, attr) == 24_000
+    assert effective_context_tokens(config) == 200_000
 
 
 def test_mistral_configures_sdk_timeout_in_milliseconds():
@@ -400,3 +454,85 @@ def test_engine_reports_provider_errors_without_copying_provider_details(
         )
 
     assert str(error.value) == message
+
+
+def test_engine_rejects_diff_exceeding_configured_context_and_logs_error(
+    agent, make_settings, project, merge_request, source, caplog
+):
+    settings = make_settings(model={"context_tokens": 50})
+    large_patch = Patch([FileDiff("big.py", "big.py", "+" + "x" * 1000)])
+
+    with caplog.at_level(logging.ERROR), pytest.raises(ReviewFailure) as error:
+        AgnoReviewEngine(settings, "fake-key").review(
+            project, merge_request, source, large_patch, []
+        )
+
+    assert error.value.retryable is False
+    assert "Diff too large" in str(error.value)
+    agent.assert_not_called()
+    assert any(
+        record.levelno == logging.ERROR and "context_tokens" in record.message
+        for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize(
+    ("status_code", "provider_message"),
+    [
+        (400, "This model's maximum context length is 128000 tokens."),
+        (413, "Request payload too large."),
+    ],
+)
+def test_engine_maps_provider_context_errors_to_non_retryable_diff_too_large(
+    agent,
+    make_settings,
+    project,
+    merge_request,
+    source,
+    status_code,
+    provider_message,
+    caplog,
+):
+    agent.return_value.run.side_effect = ModelProviderError(
+        provider_message, status_code=status_code
+    )
+
+    with caplog.at_level(logging.ERROR), pytest.raises(ReviewFailure) as error:
+        AgnoReviewEngine(make_settings(), "fake-key").review(
+            project, merge_request, source, Patch(), []
+        )
+
+    assert error.value.retryable is False
+    assert "Diff too large" in str(error.value)
+    assert any(
+        record.levelno == logging.ERROR and provider_message in record.message
+        for record in caplog.records
+    )
+
+
+def test_engine_logs_error_diagnostics_on_empty_json_response(
+    agent, make_settings, project, merge_request, source, caplog
+):
+    agent.return_value.run.return_value = SimpleNamespace(
+        status=RunStatus.completed,
+        content="   ",
+        reasoning_content="thought " * 20,
+        metrics={"output_tokens": 12000},
+        tools=["read_file"],
+    )
+
+    with (
+        caplog.at_level(logging.ERROR),
+        pytest.raises(ReviewFailure, match="empty JSON review response"),
+    ):
+        AgnoReviewEngine(make_settings(), "fake-key").review(
+            project, merge_request, source, Patch(), []
+        )
+
+    assert any(
+        record.levelno == logging.ERROR
+        and "empty JSON review response" in record.message
+        and "reasoning_chars=160" in record.message
+        and "tool_calls=1" in record.message
+        for record in caplog.records
+    )
