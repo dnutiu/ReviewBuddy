@@ -259,12 +259,13 @@ def test_inline_publication_does_not_fall_back_on_server_failure(gitlab_gateway,
 
 
 @pytest.mark.parametrize("replacement", ["a", "b", "f"])
-def test_prune_review_summaries_keeps_the_newest_bot_summary(
+def test_prune_review_comments_removes_completed_review_starts_and_older_summaries(
     gitlab_gateway, replacement
 ):
     path = "/api/v4/projects/42/merge_requests/3/notes"
     newest = "**📝 ReviewBuddy · No actionable findings**"
-    older = "**📝 ReviewBuddy · 1 actionable finding**"
+    older = "**📝 ReviewBuddy · 2 actionable findings**"
+    started = "**👀 ReviewBuddy · Review started**"
 
     def note(note_id, heading, key, *, author=10, index=0, **fields):
         return {
@@ -276,12 +277,14 @@ def test_prune_review_summaries_keeps_the_newest_bot_summary(
 
     pages = {
         "1": [
+            note(21, started, "f"),  # A newer review has started.
             note(20, newest, "a", author=11),
             note(19, newest, "a"),
-            note(18, "**👀 ReviewBuddy · Review started**", "c"),
+            note(18, started, "c"),
             note(17, older, "b"),
         ],
         "2": [
+            note(21, started, "f"),
             note(19, newest, "a"),  # Offset pagination can repeat a note.
             note(16, "**⚠️ ReviewBuddy · Review failed**", "d"),
             note(15, "**📝 ReviewBuddy · Review incomplete**", "e"),
@@ -290,6 +293,8 @@ def test_prune_review_summaries_keeps_the_newest_bot_summary(
             note(12, "**💡 [LOW]** A finding", "b", index=1),
             note(11, older, "b", index=1),
             {"id": 10, "author": {"id": 10}, "body": older},
+            note(9, started, "d"),
+            note(8, started, "c", author=11),
         ],
     }
     visited = []
@@ -314,10 +319,10 @@ def test_prune_review_summaries_keeps_the_newest_bot_summary(
         deleted.append(note_id)
         return httpx.Response(404 if note_id == 17 else 204)
 
-    gitlab_gateway(respond).prune_review_summaries(42, 3, f"{replacement * 64}:0")
+    gitlab_gateway(respond).prune_review_comments(42, 3, f"{replacement * 64}:0")
 
     assert visited == ["1", "2"]
-    assert deleted == ([] if replacement == "f" else [17, 15])
+    assert deleted == ([] if replacement == "f" else [18, 17, 15, 9])
 
 
 @pytest.mark.parametrize(("status", "approved"), [(201, True), (409, False)])

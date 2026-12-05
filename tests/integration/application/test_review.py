@@ -15,7 +15,7 @@ from reviewbuddy.application.ports import (
     ReviewEngine,
     ReviewFailure,
 )
-from reviewbuddy.application.publication import OpenReviewNote
+from reviewbuddy.application.publication import OpenReviewNote, finding_fingerprint
 from reviewbuddy.application.repositories import Job
 from reviewbuddy.application.review import (
     DiffPending,
@@ -49,6 +49,12 @@ def gateway(project, merge_request):
     gateway.published_markers.return_value = set()
     gateway.open_review_notes.return_value = []
     gateway.approve.return_value = True
+
+    def publish(_project_id, _iid, note, _marker):
+        if finding_fingerprint(note.body) is not None:
+            gateway.open_review_notes.return_value.append(OpenReviewNote(note.body))
+
+    gateway.publish.side_effect = publish
     return gateway
 
 
@@ -120,7 +126,7 @@ def test_clean_review_approves_the_reviewed_sha(
     assert expected in summary
     assert gateway.mock_calls[-2:] == [
         call.publish(*gateway.publish.call_args.args),
-        call.prune_review_summaries(
+        call.prune_review_comments(
             job.project_id, job.iid, gateway.publish.call_args.args[3]
         ),
     ]
@@ -221,11 +227,12 @@ def test_resume_after_inline_thread_was_accepted(reviewer, gateway, refs, job):
     gateway.publish.side_effect = [None, TimeoutError]
     with pytest.raises(TimeoutError):
         reviewer.run(job)
-    gateway.prune_review_summaries.assert_not_called()
+    gateway.prune_review_comments.assert_not_called()
 
     _, _, note, marker = gateway.publish.call_args_list[1].args
     assert note.position == DiffPosition(refs, "old.conf", "new.conf", "old", 5)
     gateway.published_markers.return_value = {marker}
+    gateway.open_review_notes.return_value = [OpenReviewNote(note.body)]
     gateway.publish.reset_mock(side_effect=True)
 
     reviewer.run(job)
@@ -237,7 +244,7 @@ def test_resume_after_inline_thread_was_accepted(reviewer, gateway, refs, job):
 
 
 def test_summary_cleanup_retries_without_reposting_the_review(reviewer, gateway, job):
-    gateway.prune_review_summaries.side_effect = [TimeoutError, None]
+    gateway.prune_review_comments.side_effect = [TimeoutError, None]
     with pytest.raises(TimeoutError):
         reviewer.run(job)
 
@@ -253,7 +260,7 @@ def test_summary_cleanup_retries_without_reposting_the_review(reviewer, gateway,
     gateway.publish.assert_not_called()
     gateway.approve.assert_called_once()
     reviewer.engine.review.assert_called_once()
-    assert gateway.prune_review_summaries.call_args_list == [
+    assert gateway.prune_review_comments.call_args_list == [
         call(job.project_id, job.iid, marker),
         call(job.project_id, job.iid, marker),
     ]
@@ -416,6 +423,7 @@ def test_retry_can_duplicate_marker_while_original_post_is_in_flight(
     assert original == duplicate
     assert "<!-- reviewbuddy:" in original
     assert "1 actionable finding" in summary
+    assert summary.count("Removed fallback") == 1
     reviewer.engine.review.assert_called_once()
 
 
@@ -670,22 +678,53 @@ def test_fixed_threads_are_resolved_on_complete_review_but_not_on_incomplete(
     reviewer.engine.review.return_value = ReviewResult("clean", "Clean.", [])
     reviewer.run(job)
     gateway.resolve_discussion.assert_not_called()
+    incomplete_summary = gateway.publish.call_args.args[2].body
+    assert "Review incomplete" in incomplete_summary
+    assert "Fixed bug · old.conf · old line 5" in incomplete_summary
+    assert "Still broken · new.conf · new line 7" in incomplete_summary
 
-    # Complete review on a new commit resolves "disc-fixed" and keeps "disc-open".
     new_head = "8" * 40
     gateway.merge_request.return_value = replace(
         merge_request, sha=new_head, diff_refs=replace(refs, head_sha=new_head)
     )
     source.patch.return_value.limitations.clear()
-    still_broken = Finding(
-        "medium", "new.conf", "new", 7, "Still broken", "Bug.", "Fix."
-    )
-    reviewer.engine.review.return_value = ReviewResult("findings", "", [still_broken])
+    new_finding = Finding("low", "old.conf", "old", 5, "New issue", "Bug.", "Fix.")
+
+    def resolve(_project_id, _iid, discussion_id):
+        if discussion_id == "disc-fixed":
+            gateway.open_review_notes.return_value.remove(fixed_note)
+            return True
+        return False
+
+    gateway.resolve_discussion.side_effect = resolve
+    reviewer.engine.review.return_value = ReviewResult("findings", "", [new_finding])
     reviewer.run(replace(job, key="webhook-2", head=new_head))
 
-    gateway.resolve_discussion.assert_called_once_with(
-        job.project_id, job.iid, "disc-fixed"
-    )
+    assert gateway.resolve_discussion.call_args_list == [
+        call(job.project_id, job.iid, "disc-fixed"),
+        call(job.project_id, job.iid, "disc-open"),
+    ]
+    summary = gateway.publish.call_args.args[2].body
+    assert summary.startswith("**📝 ReviewBuddy · 2 actionable findings**")
+    assert "**Severity** ⚠️ 1 medium, 💡 1 low" in summary
+    assert "Still broken · new.conf · new line 7" in summary
+    assert "New issue · old.conf · old line 5" in summary
+    assert "Fixed bug" not in summary
+
+
+def test_clean_review_does_not_approve_if_an_earlier_finding_is_open(
+    reviewer, gateway, job
+):
+    gateway.open_review_notes.return_value = [
+        OpenReviewNote("**🔴 [HIGH]** Earlier issue\n\n**Location** old.conf")
+    ]
+
+    reviewer.run(job)
+
+    summary = gateway.publish.call_args.args[2].body
+    assert summary.startswith("**📝 ReviewBuddy · 1 actionable finding**")
+    assert "Earlier issue · old.conf" in summary
+    gateway.approve.assert_not_called()
 
 
 def test_distinct_lines_with_same_path_and_title_are_both_published(

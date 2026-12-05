@@ -10,7 +10,12 @@ import httpx
 from pydantic import BaseModel, PositiveInt, StringConstraints, field_validator
 
 from ..application.ports import MergeRequestUnavailable, RemoteRequestError
-from ..application.publication import REVIEW_SUMMARY_PREFIX, Note, OpenReviewNote
+from ..application.publication import (
+    REVIEW_STARTED_HEADING,
+    REVIEW_SUMMARY_PREFIX,
+    Note,
+    OpenReviewNote,
+)
 from ..domain.merge_requests import COMMIT_SHA_PATTERN, DiffRefs, MergeRequest, Project
 from .diff_position import encode_position
 
@@ -308,12 +313,13 @@ class GitLabGateway:
             body += "\n\nGitLab could not attach this finding to the diff."
         self._check_status(self.client.post(f"{path}/notes", json={"body": body}))
 
-    def prune_review_summaries(self, project_id: int, iid: int, marker: str) -> None:
-        """Delete older standalone summaries written by the service account."""
+    def prune_review_comments(self, project_id: int, iid: int, marker: str) -> None:
+        """Delete standalone start notes and summaries older than the newest summary."""
         if self.user_id is None:
             self.user_id = int(self._get("user")["id"])
         path = f"{self._mr_path(project_id, iid)}/notes"
-        summaries: dict[int, str] = {}
+        review_notes: dict[int, bool] = {}
+        replacement_visible = False
         for note in self._pages(path, sort="desc", order_by="created_at"):
             if (
                 note["author"]["id"] != self.user_id
@@ -322,16 +328,24 @@ class GitLabGateway:
             ):
                 continue
             body = note["body"]
-            if not body.startswith(REVIEW_SUMMARY_PREFIX):
+            is_summary = body.startswith(REVIEW_SUMMARY_PREFIX)
+            if not is_summary and not body.startswith(f"{REVIEW_STARTED_HEADING}\n"):
                 continue
             match = MARKER.fullmatch(body.rpartition("\n")[2])
-            if match and match[1].endswith(":0"):
-                summaries[int(note["id"])] = match[1]
+            if not match or not match[1].endswith(":0"):
+                continue
+            review_notes[int(note["id"])] = is_summary
+            if is_summary and match[1] == marker:
+                replacement_visible = True
 
         # Wait until the replacement is visible and finish paging before deleting.
-        if marker not in summaries.values():
+        if not replacement_visible:
             return
-        for note_id in list(summaries)[1:]:
+        newest_summary = next(
+            note_id for note_id, is_summary in review_notes.items() if is_summary
+        )
+        note_ids = list(review_notes)
+        for note_id in note_ids[note_ids.index(newest_summary) + 1 :]:
             response = self.client.delete(f"{path}/{note_id}")
             if response.status_code != 404:
                 self._check_status(response)

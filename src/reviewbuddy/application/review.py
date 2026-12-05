@@ -37,6 +37,7 @@ from .publication import (
     plan_chunk_publication,
     plan_publication,
     started_note,
+    summary_with_open_findings,
 )
 from .repositories import Job, ProjectMemoryRepository, ReviewPlanRepository
 
@@ -492,7 +493,7 @@ class ReviewMergeRequest:
         *,
         current_fingerprints: set[tuple[str, str]] | None = None,
     ) -> bool:
-        """Publish the review and remove superseded summaries.
+        """Publish the review and remove superseded review status comments.
 
         Check the revision before publishing or approving. Use existing note
         markers to resume interrupted publication and skip findings with an
@@ -524,11 +525,12 @@ class ReviewMergeRequest:
 
         marker = f"{key}:0"
         if marker not in published:
+            open_notes = self.merge_requests.open_review_notes(job.project_id, job.iid)
+            summary, open_finding_count = summary_with_open_findings(plan, open_notes)
             current = self._current(job, refs, target_branch)
             if not current:
                 return False
-            summary = plan.summary
-            if plan.approve and self.auto_approve:
+            if plan.approve and self.auto_approve and not open_finding_count:
                 if current.approval_pending:
                     raise DiffPending(
                         "GitLab is still preparing the revision for approval"
@@ -544,5 +546,5 @@ class ReviewMergeRequest:
                     else "\n\nGitLab declined the approval. Please check the approval rules."
                 )
             self.merge_requests.publish(job.project_id, job.iid, Note(summary), marker)
-        self.merge_requests.prune_review_summaries(job.project_id, job.iid, marker)
+        self.merge_requests.prune_review_comments(job.project_id, job.iid, marker)
         return True

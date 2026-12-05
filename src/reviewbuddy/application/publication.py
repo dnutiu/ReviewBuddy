@@ -4,6 +4,7 @@ import html
 import re
 from collections import Counter
 from dataclasses import dataclass
+from typing import cast
 
 from ..domain.merge_requests import DiffRefs
 from ..domain.reviews import (
@@ -24,28 +25,51 @@ SEVERITY_EMOJI: dict[Severity, str] = {
 }
 
 REVIEW_SUMMARY_PREFIX = "**📝 ReviewBuddy · "
+REVIEW_STARTED_HEADING = "**👀 ReviewBuddy · Review started**"
 _FINDING_HEADING = re.compile(
-    r"^\*\*[^*]*\[(?:CRITICAL|HIGH|MEDIUM|LOW)\]\*\*\s+(.+)$", re.IGNORECASE
+    r"^\*\*[^*]*\[(?P<severity>CRITICAL|HIGH|MEDIUM|LOW)\]\*\*\s+(?P<title>.+)$",
+    re.IGNORECASE,
 )
 _FINDING_LOCATION = re.compile(r"^\*\*Location\*\*\s+(.+)$")
+_SEVERITY_PREFIX = "**Severity** "
 
 
-def finding_fingerprint(body: str) -> tuple[str, str] | None:
-    """Extract a normalized (location, title) key from a ReviewBuddy finding note."""
+@dataclass(frozen=True)
+class _FindingNote:
+    severity: Severity
+    title: str
+    location: str
+
+    def fingerprint(self) -> tuple[str, str]:
+        return (
+            " ".join(self.location.split()).casefold(),
+            " ".join(self.title.split()).casefold(),
+        )
+
+
+def _parse_finding_note(body: str) -> _FindingNote | None:
+    """Read the severity, title, and location of a published finding."""
     lines = body.splitlines()
     if not lines:
         return None
     heading = _FINDING_HEADING.match(lines[0].strip())
     if not heading:
         return None
-    title = " ".join(heading.group(1).split()).casefold()
     for line in lines[1:6]:
         location = _FINDING_LOCATION.match(line.strip())
         if location:
-            normalized_location = " ".join(location.group(1).split()).casefold()
-            if normalized_location and title:
-                return (normalized_location, title)
+            return _FindingNote(
+                cast(Severity, heading["severity"].lower()),
+                heading["title"],
+                location[1],
+            )
     return None
+
+
+def finding_fingerprint(body: str) -> tuple[str, str] | None:
+    """Extract a normalized (location, title) key from a ReviewBuddy finding note."""
+    finding = _parse_finding_note(body)
+    return finding.fingerprint() if finding else None
 
 
 @dataclass(frozen=True)
@@ -133,7 +157,7 @@ def _format_duration(seconds: float) -> str:
 def started_note(refs: DiffRefs, estimated_duration: str | None = None) -> Note:
     """Announce that ReviewBuddy has started reviewing the merge request diff."""
     body = (
-        "**👀 ReviewBuddy · Review started**\n\n"
+        f"{REVIEW_STARTED_HEADING}\n\n"
         f"I started reviewing commit `{refs.head_sha[:12]}` "
         f"(diff `{refs.base_sha[:12]}..{refs.head_sha[:12]}`)."
     )
@@ -175,6 +199,21 @@ def _format_finding_notes(
     return notes, severity_counts
 
 
+def _finding_heading(count: int) -> str:
+    if not count:
+        return "No actionable findings"
+    return f"{count} actionable finding{'s' if count != 1 else ''}"
+
+
+def _format_severity(counts: Counter[Severity]) -> str:
+    breakdown = ", ".join(
+        f"{emoji} {counts[severity]} {severity}"
+        for severity, emoji in SEVERITY_EMOJI.items()
+        if counts[severity]
+    )
+    return f"{_SEVERITY_PREFIX}{breakdown}"
+
+
 def _format_summary(
     *,
     verdict: Verdict,
@@ -192,20 +231,11 @@ def _format_summary(
         heading = "Review incomplete"
         intro = f"I couldn’t complete my review of commit {commit}."
     else:
-        heading = (
-            "No actionable findings"
-            if verdict == "clean"
-            else f"{finding_count} actionable finding{'s' if finding_count != 1 else ''}"
-        )
+        heading = _finding_heading(finding_count)
         intro = f"Thanks for the update! I reviewed commit {commit}."
     summary = f"{REVIEW_SUMMARY_PREFIX}{heading}**\n\n{intro}"
     if severity_counts:
-        breakdown = ", ".join(
-            f"{emoji} {severity_counts[severity]} {severity}"
-            for severity, emoji in SEVERITY_EMOJI.items()
-            if severity_counts[severity]
-        )
-        summary += f"\n\n**Severity** {breakdown}"
+        summary += f"\n\n{_format_severity(severity_counts)}"
     if summary_text.strip():
         summary += f"\n\n{_safe_text(summary_text, summary_limit)}"
     if limitations:
@@ -217,6 +247,36 @@ def _format_summary(
     if duration_seconds is not None:
         summary += f"\n\n**Duration** {_format_duration(duration_seconds)}"
     return summary
+
+
+def summary_with_open_findings(
+    plan: PublicationPlan, open_notes: list[OpenReviewNote]
+) -> tuple[str, int]:
+    """Update the saved summary using the actionable findings still open in GitLab."""
+    findings: dict[tuple[str, str], _FindingNote] = {}
+    for note in open_notes:
+        if finding := _parse_finding_note(note.body):
+            findings.setdefault(finding.fingerprint(), finding)
+
+    count = len(findings)
+    heading, intro, *details = plan.summary.split("\n\n")
+    if plan.verdict != "incomplete":
+        heading = f"{REVIEW_SUMMARY_PREFIX}{_finding_heading(count)}**"
+    if details and details[0].startswith(_SEVERITY_PREFIX):
+        details.pop(0)
+    if not findings:
+        return "\n\n".join([heading, intro, *details]), count
+
+    counts = Counter(finding.severity for finding in findings.values())
+    findings_list = "\n".join(
+        f"- {emoji} **[{severity.upper()}]** {finding.title} · {finding.location}"
+        for severity, emoji in SEVERITY_EMOJI.items()
+        for finding in findings.values()
+        if finding.severity == severity
+    )
+    return "\n\n".join(
+        [heading, intro, _format_severity(counts), findings_list, *details]
+    ), count
 
 
 def plan_chunk_publication(decision: ReviewDecision, refs: DiffRefs) -> ChunkPlan:
