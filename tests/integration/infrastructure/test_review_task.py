@@ -64,3 +64,15 @@ def test_review_task_closes_failed_gitlab_connections(
 
     assert result == message
     gateway.close.assert_called_once()
+
+
+@pytest.mark.parametrize(("attempts", "retrying"), [(1, False), (2, True)])
+def test_worker_uses_retry_prompt_after_first_attempt(task, refs, attempts, retrying):
+    with (
+        patch("reviewbuddy.infrastructure.review_task.GitLabGateway"),
+        patch("reviewbuddy.infrastructure.review_task.ReviewMergeRequest"),
+        patch("reviewbuddy.infrastructure.review_task.AgnoReviewEngine") as engine,
+    ):
+        assert task(Job("delivery", 42, 3, refs.head_sha, attempts)) is None
+
+    engine.assert_called_once_with(task.settings, "test-key", retrying=retrying)

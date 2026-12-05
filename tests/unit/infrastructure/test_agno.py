@@ -3,6 +3,7 @@
 import json
 from dataclasses import asdict, replace
 from types import SimpleNamespace
+from typing import get_args
 from unittest.mock import Mock, patch
 
 import pytest
@@ -20,7 +21,8 @@ from agno.run.base import RunStatus
 from botocore.exceptions import NoRegionError
 
 from reviewbuddy.application.ports import ReviewFailure, SourceRevision
-from reviewbuddy.config import ModelConfig
+from reviewbuddy.config import ModelConfig, ModelProvider
+from reviewbuddy.domain.compatibility import CompatibilityResult
 from reviewbuddy.domain.reviews import (
     CodeSuggestion,
     FileDiff,
@@ -280,6 +282,8 @@ def test_engine_sends_bounded_review_context_and_converts_structured_findings(
     [
         (RunStatus.cancelled, ReviewResponse(verdict="clean", summary="", findings=[])),
         (RunStatus.completed, "Unstructured response"),
+        (RunStatus.completed, '{"verdict":"clean","summary":"Cut off","findings":['),
+        (RunStatus.completed, {"verdict": "clean"}),
     ],
 )
 def test_engine_requires_a_completed_structured_result(
@@ -301,6 +305,69 @@ def test_engine_requires_a_completed_structured_result(
         AgnoReviewEngine(make_settings(), "fake-key").review(
             project, merge_request, source, Patch(), []
         )
+
+
+@pytest.mark.parametrize("provider", get_args(ModelProvider))
+@pytest.mark.parametrize("compatibility", [False, True], ids=["individual", "group"])
+def test_empty_provider_reply_can_recover_on_the_next_attempt(
+    agent,
+    make_settings,
+    project,
+    merge_request,
+    source,
+    provider,
+    compatibility,
+    monkeypatch,
+):
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com")
+    monkeypatch.setattr("reviewbuddy.infrastructure.agno.boto3.client", Mock())
+    settings = make_settings(model={"provider": provider})
+    if compatibility:
+        content = '{"incomplete": false, "findings": []}'
+        expected = CompatibilityResult([], False)
+    else:
+        content = {"verdict": "clean", "summary": "Checked.", "findings": []}
+        expected = ReviewResult("clean", "Checked.", [])
+
+    def review(engine):
+        if compatibility:
+            return engine.review_compatibility([])
+        return engine.review(project, merge_request, source, Patch(), [])
+
+    agent.return_value.run.side_effect = [
+        SimpleNamespace(status=RunStatus.completed, content=" \n "),
+        SimpleNamespace(status=RunStatus.completed, content=content),
+    ]
+
+    with pytest.raises(ReviewFailure, match="empty JSON review response"):
+        review(AgnoReviewEngine(settings, "fake-key"))
+    agent.return_value.run.assert_called_once()
+
+    assert review(AgnoReviewEngine(settings, "fake-key", retrying=True)) == expected
+
+    first, retry = (call.kwargs for call in agent.call_args_list)
+    assert any("Example shape" in line for line in first["instructions"])
+    reminder = "keep the final JSON compact"
+    assert not any(reminder in line for line in first["instructions"])
+    assert any(reminder in line for line in retry["instructions"])
+    assert retry["structured_outputs"] is first["structured_outputs"]
+    assert retry["use_json_mode"] is first["use_json_mode"]
+
+
+def test_engine_accepts_a_complete_fenced_json_reply(
+    agent, make_settings, project, merge_request, source
+):
+    payload = '{"verdict":"incomplete","summary":"Missing context","findings":[]}'
+    agent.return_value.run.return_value = SimpleNamespace(
+        status=RunStatus.completed,
+        content=f"```json\n{payload}\n```",
+    )
+
+    result = AgnoReviewEngine(make_settings(), "fake-key").review(
+        project, merge_request, source, Patch(), []
+    )
+
+    assert result == ReviewResult("incomplete", "Missing context", [])
 
 
 @pytest.mark.parametrize(

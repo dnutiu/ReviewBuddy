@@ -100,6 +100,7 @@ class ReviewTask:
             engine = AgnoReviewEngine(
                 self.settings,
                 self.model_api_key.get_secret_value() if self.model_api_key else None,
+                retrying=job.attempts > 1,
             )
             if job.compatibility:
                 ReviewCompatibility(

@@ -461,7 +461,8 @@ Remove the MR references to mark the report inactive.
   publishing. If GitLab rejects an inline position, it publishes a regular note
   with the file and line. SQLite persists the queue and publication plan.
   Published notes have hidden markers so a retry can resume a partial review.
-- Failed reviews use exponential backoff for up to six attempts. After the last
+- Failed reviews use exponential backoff for up to six attempts. Each retry asks
+  the configured model for a concise, complete JSON result. After the last
   attempt, ReviewBuddy queues a GitLab comment with the commit and a sanitized
   reason. The comment can be retried independently and is skipped if the MR or
   revision is superseded or its review has since completed. Redeliver a failed
