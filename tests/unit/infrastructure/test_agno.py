@@ -37,6 +37,7 @@ from reviewbuddy.domain.reviews import (
 )
 from reviewbuddy.infrastructure.agno import (
     AgnoReviewEngine,
+    DurationEstimateResponse,
     FindingResponse,
     ReviewResponse,
     build_model,
@@ -588,3 +589,55 @@ def test_engine_includes_part_context_and_prior_findings_for_split_reviews(
             "title": "Null deref",
         }
     ]
+
+
+def test_engine_estimates_review_duration_from_model_and_diff_metrics(
+    agent, make_settings
+):
+    settings = make_settings(
+        model={
+            "provider": "deepseek",
+            "id": "deepseek-v4-pro",
+            "reasoning_effort": "low",
+            "context_tokens": 1_000_000,
+        }
+    )
+    agent.return_value.run.return_value = SimpleNamespace(
+        status=RunStatus.completed,
+        content=DurationEstimateResponse(estimated_duration="~2-4 minutes"),
+    )
+
+    estimate = AgnoReviewEngine(settings, "fake-key").estimate_duration(
+        files_changed=12,
+        lines_added=340,
+        lines_removed=45,
+        patch_bytes=28_000,
+        parts=2,
+    )
+
+    assert estimate == "~2-4 minutes"
+    prompt = json.loads(agent.return_value.run.call_args.args[0])
+    assert prompt["provider"] == "deepseek"
+    assert prompt["model"] == "deepseek-v4-pro"
+    assert prompt["reasoning_effort"] == "low"
+    assert prompt["context_tokens"] == 1_000_000
+    assert prompt["files_changed"] == 12
+    assert prompt["lines_added"] == 340
+    assert prompt["lines_removed"] == 45
+    assert prompt["review_parts"] == 2
+
+
+def test_engine_duration_estimator_returns_none_on_error(agent, make_settings):
+    agent.return_value.run.side_effect = ModelProviderError(
+        "Overloaded", status_code=503
+    )
+
+    estimate = AgnoReviewEngine(make_settings(), "fake-key").estimate_duration(
+        files_changed=1,
+        lines_added=5,
+        lines_removed=2,
+        patch_bytes=400,
+        parts=1,
+    )
+
+    assert estimate is None

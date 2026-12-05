@@ -117,6 +117,18 @@ class CodeCheckout(Protocol):
 class ReviewEngine(Protocol):
     """Analyze the diff and propose findings for the workflow to verify."""
 
+    def estimate_duration(
+        self,
+        *,
+        files_changed: int,
+        lines_added: int,
+        lines_removed: int,
+        patch_bytes: int,
+        parts: int,
+    ) -> str | None:
+        """Estimate how long the review will take, or return None if unavailable."""
+        ...
+
     def review(
         self,
         project: Project,

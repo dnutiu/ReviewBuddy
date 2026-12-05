@@ -97,13 +97,16 @@ def _format_duration(seconds: float) -> str:
     return f"{minutes}m {secs}s"
 
 
-def started_note(refs: DiffRefs) -> Note:
+def started_note(refs: DiffRefs, estimated_duration: str | None = None) -> Note:
     """Announce that ReviewBuddy has started reviewing the merge request diff."""
-    return Note(
+    body = (
         "**👀 ReviewBuddy · Review started**\n\n"
         f"I started reviewing commit `{refs.head_sha[:12]}` "
         f"(diff `{refs.base_sha[:12]}..{refs.head_sha[:12]}`)."
     )
+    if estimated_duration and estimated_duration.strip():
+        body += f"\n\n**Estimated duration** {_safe_text(estimated_duration, 80)}"
+    return Note(body)
 
 
 def failure_note(head: str, reason: str) -> Note:

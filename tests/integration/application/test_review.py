@@ -72,6 +72,7 @@ def reviewer(gateway, source, jobs, tmp_path):
     checkout = Mock(spec=CodeCheckout)
     checkout.checkout.side_effect = lambda *args: nullcontext(source)
     engine = Mock(spec=ReviewEngine)
+    engine.estimate_duration.return_value = "~1 minute"
     engine.review.return_value = ReviewResult("clean", "Clean.", [])
     return ReviewMergeRequest(
         merge_requests=gateway,
@@ -103,6 +104,14 @@ def test_clean_review_approves_the_reviewed_sha(
     started = gateway.publish.call_args_list[0].args[2].body
     summary = gateway.publish.call_args_list[1].args[2].body
     assert started.startswith("**👀 ReviewBuddy · Review started**")
+    assert "**Estimated duration** ~1 minute" in started
+    reviewer.engine.estimate_duration.assert_called_once_with(
+        files_changed=1,
+        lines_added=1,
+        lines_removed=1,
+        patch_bytes=len("@@ -5,1 +7,1 @@\n-old_value\n+new_value\n".encode()),
+        parts=1,
+    )
     assert summary.startswith("**📝 ReviewBuddy · No actionable findings**")
     assert "Thanks for the update!" in summary
     assert "**Duration** " in summary

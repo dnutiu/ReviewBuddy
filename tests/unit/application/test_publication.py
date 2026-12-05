@@ -164,12 +164,14 @@ def test_failure_note_collapses_whitespace_escapes_markup_and_limits_the_reason(
 
 
 def test_started_note_mentions_the_commit_and_diff_range(refs):
-    note = started_note(refs)
+    note = started_note(refs, estimated_duration="~2-3 minutes")
 
     assert note.position is None
     assert note.body.startswith("**👀 ReviewBuddy · Review started**")
     assert f"`{refs.head_sha[:12]}`" in note.body
     assert f"`{refs.base_sha[:12]}..{refs.head_sha[:12]}`" in note.body
+    assert "**Estimated duration** ~2-3 minutes" in note.body.splitlines()
+    assert "**Estimated duration**" not in started_note(refs).body
 
 
 @pytest.mark.parametrize(

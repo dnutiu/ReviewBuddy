@@ -79,6 +79,12 @@ class CompatibilityResponse(BaseModel):
     incomplete: bool
 
 
+class DurationEstimateResponse(BaseModel):
+    """Return a short human-readable estimated review duration."""
+
+    estimated_duration: str
+
+
 # Log provider failures and malformed model responses for operator diagnostics.
 logger = logging.getLogger(__name__)
 
@@ -581,6 +587,68 @@ class AgnoReviewEngine:
         async with open_mcp_tools(self.settings.mcp_servers) as tools:
             agent = self._build_agent(source, tools, part_context=part_context)
             return await asyncio.to_thread(agent.run, request)
+
+    def estimate_duration(
+        self,
+        *,
+        files_changed: int,
+        lines_added: int,
+        lines_removed: int,
+        patch_bytes: int,
+        parts: int,
+    ) -> str | None:
+        """Ask the configured model for a rough review duration estimate."""
+        model_cfg = self.settings.model
+        payload = {
+            "provider": model_cfg.provider,
+            "model": model_cfg.id,
+            "reasoning_effort": model_cfg.reasoning_effort or "default",
+            "context_tokens": effective_context_tokens(model_cfg),
+            "files_changed": files_changed,
+            "lines_added": lines_added,
+            "lines_removed": lines_removed,
+            "patch_bytes": patch_bytes,
+            "review_parts": parts,
+            "max_tool_calls_per_part": self.settings.review.max_tool_calls,
+        }
+        try:
+            model = build_model(model_cfg, self.api_key)
+            agent = Agent(
+                name="ReviewBuddy duration estimator",
+                model=model,
+                description=(
+                    "Estimate how long an automated code review will take based on the "
+                    "configured model, reasoning level, context size, and diff metrics. "
+                    "Return a short human-readable estimate such as '~30 seconds' or "
+                    "'~2-4 minutes'."
+                ),
+                instructions=[
+                    "Return one complete JSON object matching the schema. "
+                    'Example shape: {"estimated_duration": "~2-3 minutes"}.'
+                ],
+                output_schema=DurationEstimateResponse,
+                structured_outputs=model.supports_native_structured_outputs,
+                use_json_mode=not model.supports_native_structured_outputs,
+                resolve_in_context=False,
+                telemetry=False,
+            )
+            run = agent.run(json.dumps(payload, ensure_ascii=False))
+            result = _structured_result(
+                model_cfg,
+                run,
+                DurationEstimateResponse,
+                "The model did not return a duration estimate.",
+            )
+            estimate = result.estimated_duration.strip()
+            return estimate or None
+        except Exception as error:
+            logger.warning(
+                "Could not estimate review duration with %s/%s: %s",
+                model_cfg.provider,
+                model_cfg.id,
+                error,
+            )
+            return None
 
     def review(
         self,

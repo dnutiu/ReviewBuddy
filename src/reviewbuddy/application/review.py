@@ -172,7 +172,6 @@ class ReviewMergeRequest:
             plan = stored.plan
             published_findings = len(plan.findings)
         else:
-            self._announce_started(job, refs, key)
             result = self._run_review_parts(job, project, mr, refs, namespace, key)
             if result is None:
                 return
@@ -198,13 +197,32 @@ class ReviewMergeRequest:
             plan.verdict,
         )
 
-    def _announce_started(self, job: Job, refs: DiffRefs, key: str) -> None:
+    def _announce_started(
+        self, job: Job, refs: DiffRefs, key: str, patch: Patch, parts: int
+    ) -> None:
         """Post one start comment for this diff unless it was already announced."""
         marker = _started_marker(key)
         published = self.merge_requests.published_markers(job.project_id, job.iid)
         if marker in published or f"{key}:0" in published:
             return
-        self.merge_requests.publish(job.project_id, job.iid, started_note(refs), marker)
+        estimated: str | None = None
+        if parts > 0:
+            estimator = getattr(self.engine, "estimate_duration", None)
+            if callable(estimator):
+                result = estimator(
+                    files_changed=len(patch.files),
+                    lines_added=sum(len(file.additions) for file in patch.files),
+                    lines_removed=sum(len(file.removals) for file in patch.files),
+                    patch_bytes=sum(
+                        len(file.patch.encode("utf-8")) for file in patch.files
+                    ),
+                    parts=parts,
+                )
+                if isinstance(result, str) and result.strip():
+                    estimated = result.strip()
+        self.merge_requests.publish(
+            job.project_id, job.iid, started_note(refs, estimated), marker
+        )
 
     def _run_review_parts(
         self,
@@ -225,6 +243,7 @@ class ReviewMergeRequest:
                     f"Diff too large for review (exceeds {MAX_REVIEW_PARTS} parts).",
                     retryable=False,
                 )
+            self._announce_started(job, refs, key, patch, len(parts))
             if not parts:
                 plan = plan_publication(
                     evaluate_review(ReviewResult("incomplete", "", []), patch, refs),
