@@ -5,8 +5,8 @@ from contextlib import AbstractContextManager
 from typing import Protocol
 
 from ..domain.merge_requests import DiffRefs, MergeRequest, Project
-from ..domain.reviews import Patch, ReviewResult
-from .publication import Note
+from ..domain.reviews import Patch, ReviewPartContext, ReviewResult
+from .publication import Note, OpenReviewNote
 
 
 class RemoteRequestError(RuntimeError):
@@ -25,6 +25,11 @@ class MergeRequestUnavailable(RemoteRequestError):
 class ReviewFailure(RuntimeError):
     """Carry a safe explanation of a failed review for a GitLab comment."""
 
+    def __init__(self, message: str, *, retryable: bool = True):
+        """Store the safe failure message and whether the job should be retried."""
+        super().__init__(message)
+        self.retryable = retryable
+
 
 class MergeRequestGateway(Protocol):
     """Read projects and merge requests, and publish review results."""
@@ -41,8 +46,20 @@ class MergeRequestGateway(Protocol):
         """Find the markers for review notes already published."""
         ...
 
+    def open_review_notes(self, project_id: int, iid: int) -> list[OpenReviewNote]:
+        """Return unresolved ReviewBuddy notes on the merge request."""
+        ...
+
+    def resolve_discussion(self, project_id: int, iid: int, discussion_id: str) -> bool:
+        """Resolve an open merge request discussion thread."""
+        ...
+
     def publish(self, project_id: int, iid: int, note: Note, marker: str) -> None:
         """Post a marked review note to a merge request."""
+        ...
+
+    def prune_review_comments(self, project_id: int, iid: int, marker: str) -> None:
+        """Remove older summaries and start notes once the marked summary is visible."""
         ...
 
     def approve(self, project_id: int, iid: int, head: str) -> bool:
@@ -74,7 +91,13 @@ class SourceRevision(Protocol):
         """Return the commits that define the diff."""
         ...
 
-    def patch(self) -> Patch:
+    def patch(
+        self,
+        *,
+        max_files: int | None = None,
+        max_patch_bytes: int | None = None,
+        max_file_bytes: int | None = None,
+    ) -> Patch:
         """Read the changes and report any gaps in the patch."""
         ...
 
@@ -82,6 +105,10 @@ class SourceRevision(Protocol):
         self, path: str, revision: str, start_line: int, line_count: int
     ) -> str:
         """Read a range of lines from a file at the chosen revision."""
+        ...
+
+    def read_patch(self, path: str, start_hunk: int = 1, hunk_count: int = 5) -> str:
+        """Read numbered diff hunks for a changed file in this revision."""
         ...
 
     def list_files(self, prefix: str = "", offset: int = 0) -> str:
@@ -102,6 +129,18 @@ class CodeCheckout(Protocol):
 class ReviewEngine(Protocol):
     """Analyze the diff and propose findings for the workflow to verify."""
 
+    def estimate_duration(
+        self,
+        *,
+        files_changed: int,
+        lines_added: int,
+        lines_removed: int,
+        patch_bytes: int,
+        parts: int,
+    ) -> str | None:
+        """Estimate how long the review will take, or return None if unavailable."""
+        ...
+
     def review(
         self,
         project: Project,
@@ -109,6 +148,8 @@ class ReviewEngine(Protocol):
         source: SourceRevision,
         patch: Patch,
         history: list[str],
+        *,
+        part_context: ReviewPartContext | None = None,
     ) -> ReviewResult:
         """Review the patch using the source files and previous project outcomes."""
         ...

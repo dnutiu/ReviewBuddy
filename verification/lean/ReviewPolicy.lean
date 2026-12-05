@@ -163,4 +163,56 @@ example : (evaluateReview [renamedFile] refs false .findings (List.replicate 21 
 example : shouldApprove true (evaluateReview [renamedFile] refs false .clean []).1 = true := by
   decide
 
+/- Use resolved project IDs and citations whose source checks have already run. -/
+def mayShareEvidence (groups : List (List Nat)) (owner companion : Nat) : Bool :=
+  owner == companion || groups.any (fun group => group.contains owner && group.contains companion)
+
+theorem evidence_sharing_requires_a_common_group
+    (groups : List (List Nat)) (owner companion : Nat) :
+    mayShareEvidence groups owner companion = true ↔
+      owner = companion ∨ ∃ group ∈ groups, owner ∈ group ∧ companion ∈ group := by
+  simp [mayShareEvidence]
+
+theorem evidence_sharing_is_symmetric
+    (groups : List (List Nat)) (owner companion : Nat) :
+    mayShareEvidence groups owner companion = true ↔
+      mayShareEvidence groups companion owner = true := by
+  rw [evidence_sharing_requires_a_common_group, evidence_sharing_requires_a_common_group]
+  simp only [eq_comm, and_comm]
+
+structure Citation where
+  member : Nat
+  sourceVerified : Bool
+
+def verifyCompatibilityFinding : List Citation → Bool
+  | [left, right] => left.member != right.member && left.sourceVerified && right.sourceVerified
+  | _ => false
+
+theorem compatibility_finding_requires_two_verified_members
+    (evidence : List Citation) (verified : verifyCompatibilityFinding evidence = true) :
+    ∃ left right, evidence = [left, right] ∧ left.member ≠ right.member ∧
+      left.sourceVerified = true ∧ right.sourceVerified = true := by
+  match evidence with
+  | [left, right] =>
+    have checks :
+        (left.member ≠ right.member ∧ left.sourceVerified = true) ∧
+          right.sourceVerified = true := by
+      simpa [verifyCompatibilityFinding] using verified
+    exact ⟨left, right, rfl, checks.1.1, checks.1.2, checks.2⟩
+  | [] | [_] | _ :: _ :: _ :: _ =>
+    simp [verifyCompatibilityFinding] at verified
+
+inductive ReviewKind where
+  | individual | compatibility
+
+def shouldApproveReview (kind : ReviewKind) (enabled : Bool) (verdict : Verdict) : Bool :=
+  match kind with
+  | .individual => shouldApprove enabled verdict
+  | .compatibility => false
+
+theorem compatibility_review_is_advisory (enabled : Bool) (verdict : Verdict) :
+    shouldApproveReview .compatibility enabled verdict = false := by rfl
+
+example : mayShareEvidence [[1, 2], [2, 3]] 1 3 = false := by decide
+
 end ReviewPolicy

@@ -7,8 +7,8 @@ Pushed == [Original EXCEPT !.head = "h2"]
 Revisions == {Original, Retargeted, Pushed}
 Attempts == 1..2
 Summary == 0
-Finding == 1
-Markers == {Summary, Finding}
+Chunks == {1, 2}
+Markers == {Summary} \cup Chunks
 Requests == Attempts \X Markers
 
 VARIABLES plan, client, remote
@@ -17,35 +17,61 @@ PlannedMarkers == IF plan.verdict = "findings" THEN Markers ELSE {Summary}
 AcceptedMarkers == {result.request[2] : result \in remote.notes}
 Request == <<client.attempt, client.marker>>
 Current == remote.revision = Original
+AllChunksDone == \A c \in Chunks : plan.chunkDone[c]
 
 Init ==
     /\ plan \in [verdict : {"findings", "clean", "incomplete"}, autoApprove : BOOLEAN,
+                  chunkSaved : {[c \in Chunks |-> FALSE]},
+                  chunkDone : {[c \in Chunks |-> FALSE]},
                   saved : {FALSE}, completed : {FALSE}]
-    /\ client = [step |-> "save", attempt |-> 1, marker |-> Summary, seen |-> {}, afterApproval |-> FALSE]
+    /\ client = [step |-> "saveChunk", attempt |-> 1, chunk |-> 1, marker |-> 1,
+                 seen |-> {}, afterApproval |-> FALSE]
     /\ remote = [revision |-> Original, pending |-> {}, notes |-> {},
                    approvalRequests |-> {}, approvals |-> {}]
 
+AdvanceAfterChunk(c) ==
+    IF c = 1 THEN
+        [client EXCEPT !.step = "saveChunk", !.chunk = 2, !.marker = 2]
+    ELSE
+        [client EXCEPT !.step = "savePlan", !.marker = Summary]
+
+SaveChunk ==
+    /\ client.step = "saveChunk"
+    /\ LET c == client.chunk IN
+       /\ ~plan.chunkSaved[c]
+       /\ IF plan.verdict = "findings" THEN
+              /\ plan' = [plan EXCEPT !.chunkSaved[c] = TRUE]
+              /\ client' = [client EXCEPT !.step = "scan", !.marker = c]
+          ELSE
+              /\ plan' = [plan EXCEPT !.chunkSaved[c] = TRUE, !.chunkDone[c] = TRUE]
+              /\ client' = AdvanceAfterChunk(c)
+    /\ UNCHANGED remote
+
 SavePlan ==
-    /\ client.step = "save"
+    /\ client.step = "savePlan"
+    /\ AllChunksDone
     /\ plan' = [plan EXCEPT !.saved = TRUE]
-    /\ client' = [client EXCEPT !.step = "scan"]
+    /\ client' = [client EXCEPT !.step = "scan", !.marker = Summary]
     /\ UNCHANGED remote
 
 ScanMarkers ==
     /\ client.step = "scan"
-    /\ client' = [client EXCEPT !.step = "select", !.seen = AcceptedMarkers,
-                              !.marker = IF Finding \in PlannedMarkers THEN Finding ELSE Summary]
+    /\ client' = [client EXCEPT !.step = "select", !.seen = AcceptedMarkers]
     /\ UNCHANGED <<plan, remote>>
-
-NextMarker ==
-    IF client.marker = Finding THEN [client EXCEPT !.step = "select", !.marker = Summary]
-    ELSE [client EXCEPT !.step = "complete"]
 
 SelectMarker ==
     /\ client.step = "select"
-    /\ client' = IF client.marker \in client.seen THEN NextMarker
-                 ELSE [client EXCEPT !.step = "checkRevision"]
-    /\ UNCHANGED <<plan, remote>>
+    /\ IF client.marker \in client.seen THEN
+           IF client.marker \in Chunks THEN
+               /\ plan' = [plan EXCEPT !.chunkDone[client.marker] = TRUE]
+               /\ client' = AdvanceAfterChunk(client.marker)
+           ELSE
+               /\ client' = [client EXCEPT !.step = "complete"]
+               /\ UNCHANGED plan
+       ELSE
+           /\ client' = [client EXCEPT !.step = "checkRevision"]
+           /\ UNCHANGED plan
+    /\ UNCHANGED remote
 
 CheckRevision ==
     /\ client.step = "checkRevision"
@@ -87,14 +113,29 @@ AcceptNote(request) ==
 ReceiveReply ==
     /\ client.step = "waiting"
     /\ \E result \in remote.notes : result.request = Request
-    /\ client' = NextMarker
-    /\ UNCHANGED <<plan, remote>>
+    /\ IF client.marker \in Chunks THEN
+           /\ plan' = [plan EXCEPT !.chunkDone[client.marker] = TRUE]
+           /\ client' = AdvanceAfterChunk(client.marker)
+       ELSE
+           /\ client' = [client EXCEPT !.step = "complete"]
+           /\ UNCHANGED plan
+    /\ UNCHANGED remote
 
 Retry ==
     /\ client.attempt < 2
     /\ client.step \in {"waiting", "complete"}
-    /\ client' = [client EXCEPT !.step = IF Current THEN "scan" ELSE "superseded",
-                              !.attempt = @ + 1, !.afterApproval = FALSE]
+    /\ client' =
+        IF ~Current THEN
+            [client EXCEPT !.step = "superseded", !.attempt = @ + 1, !.afterApproval = FALSE]
+        ELSE IF ~plan.chunkDone[1] THEN
+            [client EXCEPT !.step = IF plan.chunkSaved[1] THEN "scan" ELSE "saveChunk",
+                           !.attempt = @ + 1, !.chunk = 1, !.marker = 1, !.afterApproval = FALSE]
+        ELSE IF ~plan.chunkDone[2] THEN
+            [client EXCEPT !.step = IF plan.chunkSaved[2] THEN "scan" ELSE "saveChunk",
+                           !.attempt = @ + 1, !.chunk = 2, !.marker = 2, !.afterApproval = FALSE]
+        ELSE
+            [client EXCEPT !.step = IF plan.saved THEN "scan" ELSE "savePlan",
+                           !.attempt = @ + 1, !.marker = Summary, !.afterApproval = FALSE]
     /\ UNCHANGED <<plan, remote>>
 
 Complete ==
@@ -109,7 +150,7 @@ UpdateRevision ==
     /\ UNCHANGED <<plan, client>>
 
 Next ==
-    \/ SavePlan \/ ScanMarkers \/ SelectMarker \/ CheckRevision
+    \/ SaveChunk \/ SavePlan \/ ScanMarkers \/ SelectMarker \/ CheckRevision
     \/ RequestApproval \/ ResolveApproval(TRUE) \/ ResolveApproval(FALSE)
     \/ PostNote \/ ReceiveReply \/ Retry \/ Complete \/ UpdateRevision
     \/ \E request \in Requests : AcceptNote(request)
@@ -118,8 +159,10 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK ==
     /\ plan \in [verdict : {"findings", "clean", "incomplete"}, autoApprove : BOOLEAN,
+                  chunkSaved : [Chunks -> BOOLEAN], chunkDone : [Chunks -> BOOLEAN],
                   saved : BOOLEAN, completed : BOOLEAN]
     /\ client.attempt \in Attempts
+    /\ client.chunk \in Chunks
     /\ client.marker \in Markers
     /\ client.seen \subseteq Markers
     /\ client.afterApproval \in BOOLEAN
@@ -130,10 +173,16 @@ TypeOK ==
     /\ remote.approvals \subseteq (Attempts \X {"h1", "h2"})
 
 SavedBeforePublishing ==
-    (remote.pending # {} \/ remote.notes # {} \/ remote.approvalRequests # {}) => plan.saved
+    /\ \A c \in Chunks :
+        ((\E r \in remote.pending : r[2] = c) \/ (\E n \in remote.notes : n.request[2] = c))
+            => plan.chunkSaved[c]
+    /\ ((\E r \in remote.pending : r[2] = Summary)
+        \/ (\E n \in remote.notes : n.request[2] = Summary)
+        \/ remote.approvalRequests # {})
+            => (plan.saved /\ AllChunksDone)
 
 CompletedPlanHasNotes ==
-    plan.completed => plan.saved /\ PlannedMarkers \subseteq AcceptedMarkers
+    plan.completed => plan.saved /\ AllChunksDone /\ PlannedMarkers \subseteq AcceptedMarkers
 
 ApprovalUsesReviewedHead ==
     /\ remote.approvalRequests # {} => plan.autoApprove /\ plan.verdict = "clean"

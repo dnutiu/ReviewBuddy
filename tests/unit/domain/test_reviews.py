@@ -12,6 +12,8 @@ from reviewbuddy.domain.reviews import (
     Patch,
     ReviewResult,
     evaluate_review,
+    part_patch_bytes,
+    split_patch,
 )
 
 
@@ -171,3 +173,56 @@ def test_review_requires_a_supported_outcome(diff, refs, verdict, expected):
     assert decision.verdict == "incomplete"
     assert decision.limitations == [expected]
     assert decision.summary == ""
+
+
+@pytest.mark.parametrize(
+    ("context_tokens", "max_patch_bytes", "expected"),
+    [
+        (None, 120_000, 120_000),
+        (1_000_000, 500_000, 500_000),
+        (32_000, 500_000, 64_000),
+        (500, 120_000, 2_000),
+    ],
+)
+def test_part_patch_bytes_derives_budget_from_context_and_ceiling(
+    context_tokens, max_patch_bytes, expected
+):
+    assert part_patch_bytes(context_tokens, max_patch_bytes) == expected
+
+
+def test_split_patch_packs_files_and_splits_oversized_file_on_hunk_boundaries():
+    hunk_a = "@@ -1,2 +1,2 @@\n-old\n+" + "a" * 1200
+    hunk_b = "@@ -20,2 +20,2 @@\n-old\n+" + "b" * 1200
+    big_file = FileDiff(
+        "big.py",
+        "big.py",
+        f"diff --git a/big.py b/big.py\n{hunk_a}\n{hunk_b}",
+        {1, 20},
+        {1, 20},
+    )
+    small_file = FileDiff("small.py", "small.py", "@@ -1 +1 @@\n+x\n", {1}, set())
+    empty_file = FileDiff("binary.bin", "binary.bin", "")
+
+    parts = split_patch(
+        Patch([big_file, small_file, empty_file]),
+        max_part_bytes=2000,
+    )
+
+    assert parts is not None
+    assert len(parts) == 2
+    assert [(part.index, part.total) for part in parts] == [(1, 2), (2, 2)]
+    assert [file.new_path for file in parts[0].files] == ["big.py"]
+    assert hunk_a in parts[0].files[0].patch
+    assert hunk_b not in parts[0].files[0].patch
+    assert [file.new_path for file in parts[1].files] == ["big.py", "small.py"]
+    assert hunk_b in parts[1].files[0].patch
+
+
+def test_split_patch_returns_none_when_diff_exceeds_max_parts():
+    files = [
+        FileDiff(f"f{i}.py", f"f{i}.py", "@@ -1 +1 @@\n+" + "x" * 1800, {1}, set())
+        for i in range(4)
+    ]
+
+    assert split_patch(Patch(files), max_part_bytes=2000, max_parts=3) is None
+    assert split_patch(Patch([FileDiff("bin.png", "bin.png", "")]), 2000) == []

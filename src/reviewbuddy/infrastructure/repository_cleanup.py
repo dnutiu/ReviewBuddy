@@ -30,11 +30,17 @@ def _detach_idle_repository(data_dir: Path, project: Path, destination: Path) ->
 
         abandoned = []
         for path in worktrees.iterdir():
-            match = re.fullmatch(r"mr-([1-9][0-9]*)", path.name)
+            match = re.fullmatch(
+                r"mr-([1-9][0-9]*)(?:-compat-([1-9][0-9]*)-([1-9][0-9]*))?",
+                path.name,
+            )
             if match is None:
                 continue
             lock_path = merge_request_lock_path(
-                data_dir, cache.name, int(project.name), int(match[1])
+                data_dir,
+                cache.name,
+                int(match[2] or project.name),
+                int(match[3] or match[1]),
             )
             lock_path.parent.mkdir(parents=True, exist_ok=True)
             # Reviews release the project lock during analysis but keep their MR lock.

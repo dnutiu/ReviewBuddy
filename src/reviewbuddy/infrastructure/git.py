@@ -17,7 +17,7 @@ from urllib.parse import quote
 from ..application.ports import ReviewFailure
 from ..config import ReviewConfig
 from ..domain.merge_requests import DiffRefs, Project
-from ..domain.reviews import FileDiff, Patch
+from ..domain.reviews import MAX_FILE_PATCH_BYTES, FileDiff, Patch
 
 # Capture the starting line numbers from a Git diff hunk header.
 HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
@@ -143,12 +143,15 @@ class GitCheckout:
         gitlab_url: str,
         token: str,
         config: ReviewConfig,
+        *,
+        compatibility_owner: tuple[int, int] | None = None,
     ):
         """Set the cache location and GitLab connection details."""
         self.cache = cache.resolve() / origin
         self.gitlab_url = gitlab_url
         self.token = token
         self.config = config
+        self.compatibility_owner = compatibility_owner
 
     def _repository_url(self, project: Project) -> str:
         """Build the clone URL from the configured host and the project path."""
@@ -173,6 +176,9 @@ class GitCheckout:
         worktrees = cache / "worktrees" / str(project.id)
         worktrees.mkdir(parents=True, exist_ok=True)
         path = worktrees / f"mr-{iid}"
+        if self.compatibility_owner is not None:
+            owner_project, owner_iid = self.compatibility_owner
+            path = worktrees / f"mr-{iid}-compat-{owner_project}-{owner_iid}"
         with (worktrees / ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not project_path.exists():
@@ -249,11 +255,18 @@ class GitRevision:
         self.refs = refs
         self.config = config
 
-    def patch(self) -> Patch:
+    def patch(
+        self,
+        *,
+        max_files: int | None = None,
+        max_patch_bytes: int | None = None,
+        max_file_bytes: int | None = None,
+    ) -> Patch:
         """Read changed files and their diffs within the review limits.
 
-        Record gaps when a binary, submodule, or large change keeps the full
-        patch from being reviewed.
+        When max_file_bytes is supplied, each individual file diff is capped at
+        that size without a shared total byte cap so the caller can split large
+        merge requests into multiple review parts.
         """
         patch = Patch()
         revs = (self.refs.base_sha, self.refs.head_sha)
@@ -266,9 +279,22 @@ class GitRevision:
             )
 
         fields = iter(raw.rstrip(b"\0").split(b"\0")) if raw else iter(())
-        remaining = self.config.max_patch_bytes
+        file_limit = (
+            max_files
+            if max_files is not None
+            else (None if max_file_bytes is not None else self.config.max_files)
+        )
+        remaining = (
+            None
+            if max_file_bytes is not None and max_patch_bytes is None
+            else (
+                self.config.max_patch_bytes
+                if max_patch_bytes is None
+                else max_patch_bytes
+            )
+        )
         for index, entry in enumerate(fields):
-            if index >= self.config.max_files:
+            if file_limit is not None and index >= file_limit:
                 patch.limitations.append(
                     "Additional files exceeded the configured file limit."
                 )
@@ -292,6 +318,13 @@ class GitRevision:
             paths = [file.old_path]
             if file.new_path != file.old_path:
                 paths.append(file.new_path)
+            if remaining is not None and max_file_bytes is not None:
+                diff_limit = min(remaining, max_file_bytes)
+            elif max_file_bytes is not None:
+                diff_limit = max_file_bytes
+            else:
+                assert remaining is not None  # nosec B101
+                diff_limit = remaining
             try:
                 data = git(
                     self.path,
@@ -302,7 +335,7 @@ class GitRevision:
                     *revs,
                     "--",
                     *paths,
-                    limit=remaining,
+                    limit=diff_limit,
                 )
                 # Git pathspecs also match descendants when a file becomes a directory.
                 headers = sum(
@@ -320,8 +353,18 @@ class GitRevision:
                     )
                 else:
                     _read_hunks(file, data.decode())
-                    remaining -= len(data)
-            except OutputLimit, UnicodeDecodeError:
+                    if remaining is not None:
+                        remaining -= len(data)
+            except OutputLimit:
+                if max_file_bytes is not None and remaining is None:
+                    patch.limitations.append(
+                        f"Patch exceeded the 2 MB per-file limit for {file.new_path}."
+                    )
+                else:
+                    patch.limitations.append(
+                        f"Patch unavailable within the review limits for {file.new_path}."
+                    )
+            except UnicodeDecodeError:
                 patch.limitations.append(
                     f"Patch unavailable within the review limits for {file.new_path}."
                 )
@@ -375,6 +418,78 @@ class GitRevision:
             return content or "The requested lines are outside the file."
         except GitError, UnicodeError:
             return "This file could not be read as UTF-8 within the file size limit."
+
+    def read_patch(self, path: str, start_hunk: int = 1, hunk_count: int = 5) -> str:
+        """Read up to 20 diff hunks for a changed file in this revision."""
+        if start_hunk < 1 or not 1 <= hunk_count <= 20:
+            return "Use start_hunk >= 1 and 1 to 20 hunks."
+        if (
+            not path
+            or "\x00" in path
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+        ):
+            return "Use a repository-relative tracked file path."
+        options = ("--find-renames", "--no-ext-diff", "--no-textconv")
+        try:
+            data = git(
+                self.path,
+                "diff",
+                "--patch",
+                "--no-color",
+                *options,
+                self.refs.base_sha,
+                self.refs.head_sha,
+                "--",
+                path,
+                limit=MAX_FILE_PATCH_BYTES,
+            )
+        except OutputLimit:
+            return "This file's patch exceeds the 2 MB per-file size limit."
+        except GitError:
+            return "This file's patch is unavailable."
+        if not data:
+            return "No diff found for that path in this revision."
+        if b"\x00" in data or any(
+            line.startswith(b"Binary files ") for line in data.split(b"\n")
+        ):
+            return "This file is binary."
+        try:
+            text = data.decode()
+        except UnicodeDecodeError:
+            return "This file's patch could not be decoded as UTF-8."
+
+        lines = text.split("\n")
+        hunk_starts = [index for index, line in enumerate(lines) if HUNK.match(line)]
+        if not hunk_starts:
+            return text[:16000]
+        total_hunks = len(hunk_starts)
+        if start_hunk > total_hunks:
+            return (
+                f"The requested hunk is outside the patch ({total_hunks} hunks total)."
+            )
+        header = "\n".join(lines[: hunk_starts[0]])
+        end_index = min(start_hunk - 1 + hunk_count, total_hunks)
+        selected = [
+            "\n".join(
+                lines[
+                    hunk_starts[position] : (
+                        hunk_starts[position + 1]
+                        if position + 1 < total_hunks
+                        else len(lines)
+                    )
+                ]
+            )
+            for position in range(start_hunk - 1, end_index)
+        ]
+        content = (
+            f"[Hunks {start_hunk}-{end_index} of {total_hunks}]\n"
+            + header
+            + "\n"
+            + "\n".join(selected)
+        )
+        if len(content) > 16000:
+            return content[:16000] + "\n[Output truncated. Request fewer hunks.]"
+        return content
 
     def list_files(self, prefix: str = "", offset: int = 0) -> str:
         """List up to 100 tracked paths under a directory at the MR head."""

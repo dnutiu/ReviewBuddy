@@ -63,14 +63,20 @@ def test_cleanup_checks_recent_merge_requests_in_any_state(
     ) in caplog.record_tuples
 
 
+@pytest.mark.parametrize(
+    ("worktree_name", "owner_project", "owner_iid"),
+    [("mr-42", 1, 42), ("mr-42-compat-7-84", 7, 84)],
+)
 def test_cleanup_keeps_an_active_worktree_until_its_review_releases_it(
-    tmp_path, clone, gitlab_gateway
+    tmp_path, clone, gitlab_gateway, worktree_name, owner_project, owner_iid
 ):
     cached = clone(1)
-    worktree = cached.parent / "worktrees" / "1" / "mr-42"
+    worktree = cached.parent / "worktrees" / "1" / worktree_name
     worktree.mkdir(parents=True)
     gateway = gitlab_gateway(lambda request: httpx.Response(200, json=[]))
-    lock_path = merge_request_lock_path(tmp_path, "test-origin", 1, 42)
+    lock_path = merge_request_lock_path(
+        tmp_path, "test-origin", owner_project, owner_iid
+    )
     lock_path.parent.mkdir()
     with lock_path.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

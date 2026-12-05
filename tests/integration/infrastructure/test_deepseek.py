@@ -8,13 +8,15 @@ import httpx
 import pytest
 from openai import OpenAI
 
+from reviewbuddy.application.ports import ReviewFailure
 from reviewbuddy.domain.reviews import Patch, ReviewResult
 from reviewbuddy.infrastructure.agno import AgnoReviewEngine
 
 
 @pytest.mark.parametrize("model_id", ["deepseek-flash", "deepseek-v4-pro"])
+@pytest.mark.parametrize("blank_answer", [False, True])
 def test_deepseek_reviews_with_json_output_and_tool_calls(
-    monkeypatch, make_settings, project, merge_request, refs, model_id
+    monkeypatch, make_settings, project, merge_request, refs, model_id, blank_answer
 ):
     def read_file(path: str, revision: str, start_line: int, line_count: int) -> str:
         """Read lines from the test revision."""
@@ -62,7 +64,7 @@ def test_deepseek_reviews_with_json_output_and_tool_calls(
                     "tool_calls": [tool_call],
                 },
             ),
-            ("stop", {"content": json.dumps(review)}),
+            ("stop", {"content": "   " if blank_answer else json.dumps(review)}),
         ]
     )
     requests = []
@@ -73,6 +75,7 @@ def test_deepseek_reviews_with_json_output_and_tool_calls(
         assert request.extensions["timeout"]["read"] == 45
         body = json.loads(request.content)
         assert body["model"] == model_id
+        assert body["max_tokens"] == 393_216
         assert body["reasoning_effort"] == "high"
         assert body["thinking"] == {"type": "enabled"}
         assert body["response_format"] == {"type": "json_object"}
@@ -100,14 +103,17 @@ def test_deepseek_reviews_with_json_output_and_tool_calls(
             "agno.models.openai.chat.OpenAIClient",
             partial(OpenAI, http_client=http_client),
         )
-        result = AgnoReviewEngine(settings, "fake-key").review(
-            project, merge_request, source, Patch(), []
-        )
-
-    assert result == ReviewResult("clean", "Settings checked.", [])
+        engine = AgnoReviewEngine(settings, "fake-key")
+        if blank_answer:
+            with pytest.raises(ReviewFailure, match="empty JSON review response"):
+                engine.review(project, merge_request, source, Patch(), [])
+        else:
+            result = engine.review(project, merge_request, source, Patch(), [])
+            assert result == ReviewResult("clean", "Settings checked.", [])
     first, second = requests
     assert "read_file" in {tool["function"]["name"] for tool in first["tools"]}
     assert '"verdict"' in first["messages"][0]["content"]
+    assert "Example shape" in first["messages"][0]["content"]
     assistant, tool = second["messages"][-2:]
     assert assistant["reasoning_content"] == reasoning
     assert (tool["role"], tool["tool_call_id"], tool["content"]) == (

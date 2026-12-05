@@ -43,11 +43,13 @@ class Options(BaseModel):
 
 
 class ModelConfig(Options):
-    """Choose the review model and set its reasoning level and timeout."""
+    """Choose the review model and set its reasoning level, token limits, and timeout."""
 
     provider: ModelProvider
     id: str = Field(min_length=1)
     reasoning_effort: Literal["low", "medium", "high"] | None = None
+    context_tokens: PositiveInt | None = None
+    max_output_tokens: PositiveInt | None = None
     timeout_seconds: float = Field(default=90, gt=0, le=300)
 
 
@@ -83,6 +85,15 @@ class GitLabConfig(Options):
         return value.rstrip("/")
 
 
+ProjectGroup = Annotated[frozenset[PositiveInt], Field(min_length=2)]
+
+
+class CompatibilityConfig(Options):
+    """Control which projects may share evidence in compatibility reports."""
+
+    allowed_project_groups: frozenset[ProjectGroup] = frozenset()
+
+
 class ReviewConfig(Options):
     """Set review limits, concurrency, approval behavior, and cache retention."""
 
@@ -93,6 +104,7 @@ class ReviewConfig(Options):
     max_patch_bytes: int = Field(default=120_000, ge=2_000, le=500_000)
     max_tool_calls: int = Field(default=24, ge=1, le=60)
     repository_retention_days: PositiveInt = 30
+    compatibility: CompatibilityConfig = Field(default_factory=CompatibilityConfig)
 
 
 McpServerName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]*$")]

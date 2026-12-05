@@ -9,11 +9,14 @@ from pathlib import Path
 import httpx
 from pydantic import SecretStr
 
+from ..application.compatibility import ReviewCompatibility
 from ..application.ports import RemoteRequestError, ReviewFailure
 from ..application.repositories import Job
 from ..application.review import ReviewMergeRequest, report_review_failure
+from ..application.worker import JobFailure, TaskResult
 from ..config import Settings
-from .agno import AgnoReviewEngine
+from ..domain.reviews import part_patch_bytes
+from .agno import AgnoReviewEngine, effective_context_tokens
 from .git import GitCheckout, merge_request_lock_path
 from .gitlab import GitLabGateway
 from .sqlite import SqliteProjectMemoryRepository, SqliteReviewRepository
@@ -34,22 +37,37 @@ class ReviewTask:
     gitlab_token: SecretStr
     model_api_key: SecretStr | None
 
-    def __call__(self, job: Job) -> str | None:
+    def __call__(self, job: Job) -> TaskResult:
         """Run the job and return a safe explanation if it fails."""
         try:
             self._run(job)
         except ReviewFailure as error:
+            if not error.retryable:
+                return JobFailure(str(error), retryable=False)
             return str(error)
         except RemoteRequestError as error:
+            logger.error(
+                "Project %s MR !%s at %.12s GitLab request failed with HTTP %s",
+                job.project_id,
+                job.iid,
+                job.head,
+                error.status_code,
+            )
             return f"GitLab returned HTTP {error.status_code}."
         except httpx.TimeoutException:
             return "A request to GitLab timed out."
         except httpx.RequestError:
             return "The worker could not connect to GitLab."
         except sqlite3.Error:
+            logger.exception(
+                "Project %s MR !%s at %.12s hit a SQLite error",
+                job.project_id,
+                job.iid,
+                job.head,
+            )
             return "SQLite could not read or persist the review state."
         except Exception as error:
-            logger.warning(
+            logger.exception(
                 "Project %s MR !%s at %.12s hit an unexpected error (%s)",
                 job.project_id,
                 job.iid,
@@ -82,26 +100,49 @@ class ReviewTask:
         token = self.gitlab_token.get_secret_value()
         gitlab = GitLabGateway(url, token)
         try:
-            if job.failure_reason is not None:
+            if job.failure_reason is not None and not job.compatibility:
                 report_review_failure(
                     gitlab, self.plans, self.origin, job, job.failure_reason
                 )
                 return
+            owner = (job.project_id, job.iid)
+            checkout = GitCheckout(
+                self.data_dir / "repositories",
+                self.origin,
+                url,
+                token,
+                config,
+                compatibility_owner=owner if job.compatibility else None,
+            )
+            engine = AgnoReviewEngine(
+                self.settings,
+                self.model_api_key.get_secret_value() if self.model_api_key else None,
+                retrying=job.attempts > 1,
+            )
+            if job.compatibility:
+                ReviewCompatibility(
+                    gateway=gitlab,
+                    repository=self.plans,
+                    checkout=checkout,
+                    engine=engine,
+                    gitlab_url=url,
+                    allowed_project_groups=config.compatibility.allowed_project_groups,
+                    max_files=config.max_files,
+                    max_patch_bytes=config.max_patch_bytes,
+                ).run(owner, job.failure_reason)
+                return
             ReviewMergeRequest(
                 merge_requests=gitlab,
-                checkout=GitCheckout(
-                    self.data_dir / "repositories", self.origin, url, token, config
-                ),
-                engine=AgnoReviewEngine(
-                    self.settings,
-                    self.model_api_key.get_secret_value()
-                    if self.model_api_key
-                    else None,
-                ),
+                checkout=checkout,
+                engine=engine,
                 plans=self.plans,
                 memory=self.memory,
                 origin=self.origin,
                 auto_approve=config.auto_approve,
+                part_bytes=part_patch_bytes(
+                    effective_context_tokens(self.settings.model),
+                    config.max_patch_bytes,
+                ),
             ).run(job)
         finally:
             gitlab.close()

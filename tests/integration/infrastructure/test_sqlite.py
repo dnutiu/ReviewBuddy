@@ -8,9 +8,9 @@ from dataclasses import asdict
 from threading import Barrier
 from types import SimpleNamespace
 
-from reviewbuddy.application.publication import Note, PublicationPlan
-from reviewbuddy.application.repositories import Job, StoredReview
-from reviewbuddy.domain.reviews import DiffPosition
+from reviewbuddy.application.publication import ChunkPlan, Note, PublicationPlan
+from reviewbuddy.application.repositories import Job, StoredChunk, StoredReview
+from reviewbuddy.domain.reviews import DiffPosition, FindingDigest
 from reviewbuddy.infrastructure.sqlite import (
     SqliteProjectMemoryRepository,
     SqliteReviewRepository,
@@ -19,12 +19,12 @@ from reviewbuddy.infrastructure.sqlite import (
 
 def test_claim_enforces_project_capacity_and_merge_request_exclusion(jobs, refs):
     jobs.enqueue("first", 10, 1, refs.head_sha)
+    first = jobs.claim(max_per_project=2)
     jobs.enqueue("same-mr", 10, 1, "3" * 40)
     jobs.enqueue("second", 10, 2, refs.head_sha)
     jobs.enqueue("third", 10, 3, refs.head_sha)
     jobs.enqueue("other-project", 20, 1, refs.head_sha)
 
-    first = jobs.claim(max_per_project=2)
     second = jobs.claim(max_per_project=2)
     other = jobs.claim(max_per_project=2)
     assert (first.key, second.key, other.key) == ("first", "second", "other-project")
@@ -40,7 +40,12 @@ def test_concurrent_claims_never_run_two_revisions_of_the_same_merge_request(
     jobs, refs
 ):
     jobs.enqueue("first", 10, 1, refs.head_sha)
+    first = jobs.claim(max_per_project=2)
+    assert first == Job("first", 10, 1, refs.head_sha, 1)
     jobs.enqueue("second", 10, 1, "3" * 40)
+    assert jobs.claim(max_per_project=2) is None
+
+    jobs.finish(first)
     start = Barrier(2)
 
     def claim():
@@ -53,9 +58,80 @@ def test_concurrent_claims_never_run_two_revisions_of_the_same_merge_request(
             job for future in claims if (job := future.result(timeout=10)) is not None
         ]
 
-    assert active == [Job("first", 10, 1, refs.head_sha, 1)]
-    jobs.finish(active[0])
-    assert jobs.claim(max_per_project=2) == Job("second", 10, 1, "3" * 40, 1)
+    assert active == [Job("second", 10, 1, "3" * 40, 1)]
+
+
+def test_enqueue_supersedes_older_queued_jobs_for_the_same_merge_request(jobs, refs):
+    jobs.enqueue("rev-1", 10, 1, refs.head_sha)
+    jobs.enqueue("compatibility:hook:1", 10, 1, refs.head_sha)
+    jobs.enqueue("other-mr", 10, 2, refs.head_sha)
+    jobs.enqueue("rev-2", 10, 1, "3" * 40)
+    jobs.enqueue("rev-3", 10, 1, "5" * 40)
+
+    claimed = []
+    while (job := jobs.claim(max_per_project=5)) is not None:
+        claimed.append(job)
+        jobs.finish(job)
+
+    assert [job.key for job in claimed] == [
+        "compatibility:hook:1",
+        "other-mr",
+        "rev-3",
+    ]
+
+
+def test_superseded_running_job_does_not_retry_or_queue_failure_comment(jobs, refs):
+    jobs.enqueue("rev-1", 10, 1, refs.head_sha)
+    running = jobs.claim(max_per_project=2)
+    jobs.enqueue("rev-2", 10, 1, "3" * 40)
+
+    jobs.fail(running, 5)
+    assert jobs.claim(max_per_project=2) == Job("rev-2", 10, 1, "3" * 40, 1)
+
+    jobs.enqueue("rev-3", 10, 1, "5" * 40)
+    jobs.queue_failure_comment(Job("rev-2", 10, 1, "3" * 40, 6), "Stale failure")
+    assert jobs.claim(max_per_project=2) == Job("rev-3", 10, 1, "5" * 40, 1)
+
+
+def test_restart_supersedes_older_queued_revisions(tmp_path, refs):
+    path = tmp_path / "restart.sqlite3"
+    repo = SqliteReviewRepository(path)
+    repo.enqueue("rev-1", 10, 1, refs.head_sha)
+    repo.claim(max_per_project=2)
+    repo.enqueue("rev-2", 10, 1, "3" * 40)
+
+    reopened = SqliteReviewRepository(path)
+
+    assert reopened.claim(max_per_project=2) == Job("rev-2", 10, 1, "3" * 40, 1)
+    assert reopened.claim(max_per_project=2) is None
+
+
+def test_compatibility_poll_coalesces_and_shares_the_mr_lock(jobs, refs):
+    owner = (10, 1)
+    jobs.enqueue("regular", *owner, refs.head_sha)
+    regular = jobs.claim(max_per_project=2)
+    start = Barrier(2)
+
+    def queue_poll():
+        start.wait(timeout=5)
+        return jobs.queue_compatibility_scan(owner)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        scans = [pool.submit(queue_poll) for _ in range(2)]
+        assert sorted(scan.result(timeout=10) for scan in scans) == [False, True]
+
+    assert jobs.claim(max_per_project=2) is None
+    jobs.finish(regular)
+    compatibility = jobs.claim(max_per_project=2)
+    assert compatibility.compatibility
+    assert (compatibility.project_id, compatibility.iid) == owner
+    assert not jobs.queue_compatibility_scan(owner)
+
+    jobs.enqueue("next-regular", *owner, refs.head_sha)
+    assert jobs.claim(max_per_project=2) is None
+    jobs.finish(compatibility)
+    assert jobs.queue_compatibility_scan(owner)
+    assert jobs.claim(max_per_project=2).key == "next-regular"
 
 
 def test_claim_only_retries_after_the_delay(jobs, refs, monkeypatch):
@@ -164,3 +240,33 @@ def test_project_memory_keeps_recent_outcomes_isolated_by_namespace_and_project(
     assert reopened.recall("origin-b", 42) == ["Another instance"]
     assert reopened.recall("origin-a", 84) == ["Another project"]
     assert reopened.recall("origin-a", 100) == []
+
+
+def test_review_chunks_persist_positions_digests_and_completion_across_reopen(
+    tmp_path, refs
+):
+    path = tmp_path / "chunks.sqlite3"
+    repo = SqliteReviewRepository(path)
+    chunk = ChunkPlan(
+        findings=[
+            Note(
+                "Finding body",
+                DiffPosition(refs, "a.py", "a.py", "new", 10),
+                "````suggestion:-0+0\nfixed()\n````",
+            )
+        ],
+        summary="Part 1 summary",
+        verdict="findings",
+        limitations=[],
+        severity_counts={"high": 1},
+        digests=[FindingDigest("a.py", "new", 10, "high", "Bug")],
+    )
+
+    repo.save_review_chunk("review-key", 1, chunk)
+    reopened = SqliteReviewRepository(path)
+    assert reopened.review_chunk("review-key", 1) == StoredChunk(chunk, False)
+
+    reopened.complete_review_chunk("review-key", 1)
+    assert SqliteReviewRepository(path).review_chunk("review-key", 1) == StoredChunk(
+        chunk, True
+    )

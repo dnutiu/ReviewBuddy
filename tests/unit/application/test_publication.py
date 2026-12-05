@@ -2,7 +2,12 @@
 
 import pytest
 
-from reviewbuddy.application.publication import failure_note, plan_publication
+from reviewbuddy.application.publication import (
+    failure_note,
+    finding_fingerprint,
+    plan_publication,
+    started_note,
+)
 from reviewbuddy.domain.reviews import (
     CodeSuggestion,
     DiffPosition,
@@ -157,3 +162,48 @@ def test_failure_note_collapses_whitespace_escapes_markup_and_limits_the_reason(
     assert note.body.splitlines()[-1] == expected_prefix + "x" * (
         500 - len("<retry>\n *failed* ")
     )
+
+
+def test_started_note_mentions_the_commit_and_diff_range(refs):
+    note = started_note(refs, estimated_duration="~2-3 minutes")
+
+    assert note.position is None
+    assert note.body.startswith("**👀 ReviewBuddy · Review started**")
+    assert f"`{refs.head_sha[:12]}`" in note.body
+    assert f"`{refs.base_sha[:12]}..{refs.head_sha[:12]}`" in note.body
+    assert "**Estimated duration** ~2-3 minutes" in note.body.splitlines()
+    assert "**Estimated duration**" not in started_note(refs).body
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [(12.34, "12.3s"), (59.96, "1m 0s"), (135.2, "2m 15s"), (3665.0, "1h 1m 5s")],
+)
+def test_summary_includes_formatted_review_duration(refs, seconds, expected):
+    decision = ReviewDecision("clean", [], "", [])
+
+    plan = plan_publication(
+        decision, refs, auto_approve=False, duration_seconds=seconds
+    )
+
+    assert f"**Duration** {expected}" in plan.summary.splitlines()
+
+
+def test_finding_fingerprint_distinguishes_lines_and_ignores_non_findings(refs):
+    line_42 = (
+        "**🔴 [HIGH]** Missing  Null Check\n\n"
+        "**Location** src/app.py · new line 42\n\n"
+        "**Impact** Crash."
+    )
+    line_99 = (
+        "**🔴 [HIGH]** Missing Null Check\n\n"
+        "**Location** src/app.py · new line 99\n\n"
+        "**Impact** Crash."
+    )
+    assert finding_fingerprint(line_42) == (
+        "src/app.py · new line 42",
+        "missing null check",
+    )
+    assert finding_fingerprint(line_42) != finding_fingerprint(line_99)
+    assert finding_fingerprint(started_note(refs).body) is None
+    assert finding_fingerprint(failure_note(refs.head_sha, "Error").body) is None

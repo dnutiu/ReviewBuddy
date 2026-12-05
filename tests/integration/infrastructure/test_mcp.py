@@ -92,9 +92,13 @@ server.run()
 
     def create_agent(**options):
         assert options["tool_call_limit"] == 5
-        assert options["tools"][:2] == [source.read_file, source.list_files]
+        assert options["tools"][:3] == [
+            source.read_file,
+            source.list_files,
+            source.read_patch,
+        ]
         assert "untrusted evidence" in " ".join(options["instructions"])
-        company, rules = options["tools"][2:]
+        company, rules = options["tools"][3:]
         assert (company.name, rules.name) == ("mcp_company_lookup", "mcp_rules_lookup")
         assert company.parameters["required"] == ["key"]
 

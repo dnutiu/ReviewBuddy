@@ -9,18 +9,25 @@ from pathlib import Path
 
 from agno.learn.schemas import EntityMemory
 
-from ..application.publication import Note, PublicationPlan
+from ..application.publication import ChunkPlan, Note, PublicationPlan
 from ..application.repositories import (
+    CompatibilityReport,
+    CompatibilityRepository,
     Job,
+    MergeRequestId,
     ProjectMemoryRepository,
     ReviewJobRepository,
     ReviewPlanRepository,
+    StoredChunk,
     StoredReview,
 )
+from ..domain.reviews import FindingDigest
 from .diff_position import decode_position, encode_position
 
 
-class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
+class SqliteReviewRepository(
+    ReviewJobRepository, ReviewPlanRepository, CompatibilityRepository
+):
     """Keep the review queue and publication plans across restarts."""
 
     def __init__(self, path: Path):
@@ -48,11 +55,48 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
                     plan TEXT NOT NULL,
                     done INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS review_chunks (
+                    review_key TEXT NOT NULL,
+                    chunk_index INTEGER NOT NULL,
+                    plan TEXT NOT NULL,
+                    done INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (review_key, chunk_index)
+                );
+                CREATE TABLE IF NOT EXISTS compatibility_groups (
+                    project_id INTEGER NOT NULL,
+                    iid INTEGER NOT NULL,
+                    active INTEGER NOT NULL,
+                    revision TEXT,
+                    body TEXT,
+                    published INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (project_id, iid)
+                );
+                CREATE TABLE IF NOT EXISTS compatibility_members (
+                    owner_project INTEGER NOT NULL,
+                    owner_iid INTEGER NOT NULL,
+                    member_project INTEGER NOT NULL,
+                    member_iid INTEGER NOT NULL,
+                    PRIMARY KEY (owner_project, owner_iid, member_project, member_iid)
+                );
+                CREATE INDEX IF NOT EXISTS compatibility_member_lookup
+                    ON compatibility_members(member_project, member_iid);
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
             if "failure_reason" not in columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN failure_reason TEXT")
             db.execute("UPDATE jobs SET state = 'queued' WHERE state = 'running'")
+            db.execute("""
+                UPDATE jobs SET state = 'done'
+                WHERE state = 'queued'
+                  AND key NOT LIKE 'compatibility:%'
+                  AND EXISTS (
+                    SELECT 1 FROM jobs AS newer
+                    WHERE newer.project_id = jobs.project_id
+                      AND newer.iid = jobs.iid
+                      AND newer.key NOT LIKE 'compatibility:%'
+                      AND newer.rowid > jobs.rowid
+                  )
+            """)
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -84,6 +128,26 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
                 SELECT key, plan, done FROM legacy.reviews
                 """)
 
+    def _has_newer_review_job(self, db: sqlite3.Connection, job: Job) -> bool:
+        """Check whether a newer regular review job exists for the same MR."""
+        if job.compatibility:
+            return False
+        row = db.execute(
+            """
+            SELECT 1 FROM jobs AS current
+            JOIN jobs AS newer
+              ON newer.project_id = current.project_id
+             AND newer.iid = current.iid
+            WHERE current.project_id = ?
+              AND current.key = ?
+              AND newer.key NOT LIKE 'compatibility:%'
+              AND newer.rowid > current.rowid
+            LIMIT 1
+            """,
+            (job.project_id, job.key),
+        ).fetchone()
+        return row is not None
+
     def enqueue(
         self,
         key: str,
@@ -93,7 +157,7 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
         *,
         retry_failed: bool = True,
     ) -> bool:
-        """Queue a new delivery and retry a failed delivery when requested."""
+        """Queue a new delivery, retry when requested, and supersede older queued jobs."""
         with self._connect() as db:
             row = db.execute(
                 """
@@ -104,7 +168,26 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
                 """,
                 (key, project_id, iid, head, time.time(), retry_failed),
             )
-            return row.rowcount > 0
+            queued = row.rowcount > 0
+            if queued and not key.startswith("compatibility:"):
+                current = db.execute(
+                    "SELECT rowid FROM jobs WHERE project_id = ? AND key = ?",
+                    (project_id, key),
+                ).fetchone()
+                if current is not None:
+                    db.execute(
+                        """
+                        UPDATE jobs SET state = 'done'
+                        WHERE project_id = ?
+                          AND iid = ?
+                          AND state = 'queued'
+                          AND key != ?
+                          AND key NOT LIKE 'compatibility:%'
+                          AND rowid < ?
+                        """,
+                        (project_id, iid, key, current[0]),
+                    )
+            return queued
 
     def claim(self, *, max_per_project: int) -> Job | None:
         """Mark the next eligible job as running and count the attempt.
@@ -136,6 +219,86 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
             ).fetchone()
         return Job(*row) if row else None
 
+    def queue_compatibility_scan(self, owner: MergeRequestId) -> bool:
+        """Coalesce polling refreshes while an owner already has one queued."""
+        with self._connect() as db:
+            row = db.execute(
+                """
+                INSERT INTO jobs (key, project_id, iid, head, available_at)
+                VALUES (?, ?, ?, '', ?)
+                ON CONFLICT(project_id, key) DO UPDATE SET state = 'queued',
+                    attempts = 0, failure_reason = NULL,
+                    available_at = excluded.available_at
+                    WHERE jobs.state IN ('done', 'failed')
+                """,
+                (f"compatibility:poll:{owner[1]}", *owner, time.time()),
+            )
+            return row.rowcount > 0
+
+    def compatibility_owners(self, member: MergeRequestId) -> set[MergeRequestId]:
+        """Find groups to refresh after an MR event, including its own group."""
+        with self._connect() as db:
+            rows = db.execute(
+                """
+                SELECT owner_project, owner_iid FROM compatibility_members
+                    WHERE member_project = ? AND member_iid = ?
+                UNION SELECT project_id, iid FROM compatibility_groups
+                    WHERE project_id = ? AND iid = ? AND active = 1
+                """,
+                (*member, *member),
+            )
+            return set(rows)
+
+    def active_compatibility_owners(self) -> list[MergeRequestId]:
+        with self._connect() as db:
+            return db.execute(
+                "SELECT project_id, iid FROM compatibility_groups WHERE active = 1"
+            ).fetchall()
+
+    def track_compatibility(
+        self, owner: MergeRequestId, members: set[MergeRequestId], *, active: bool
+    ) -> None:
+        """Replace group membership and its reverse lookup atomically."""
+        with self._connect() as db:
+            db.execute(
+                """
+                INSERT INTO compatibility_groups (project_id, iid, active) VALUES (?, ?, ?)
+                ON CONFLICT(project_id, iid) DO UPDATE SET active = excluded.active
+                """,
+                (*owner, active),
+            )
+            db.execute(
+                "DELETE FROM compatibility_members WHERE owner_project = ? AND owner_iid = ?",
+                owner,
+            )
+            db.executemany(
+                "INSERT INTO compatibility_members VALUES (?, ?, ?, ?)",
+                ((*owner, *member) for member in members),
+            )
+
+    def compatibility_report(self, owner: MergeRequestId) -> CompatibilityReport | None:
+        with self._connect() as db:
+            row = db.execute(
+                """
+                SELECT revision, body, published FROM compatibility_groups
+                    WHERE project_id = ? AND iid = ? AND revision IS NOT NULL
+                """,
+                owner,
+            ).fetchone()
+        return CompatibilityReport(row[0], row[1], bool(row[2])) if row else None
+
+    def save_compatibility_report(
+        self, owner: MergeRequestId, report: CompatibilityReport
+    ) -> None:
+        with self._connect() as db:
+            db.execute(
+                """
+                UPDATE compatibility_groups SET revision = ?, body = ?, published = ?
+                    WHERE project_id = ? AND iid = ?
+                """,
+                (report.revision, report.body, report.published, *owner),
+            )
+
     def finish(self, job: Job) -> None:
         """Mark a successfully processed job as done."""
         with self._connect() as db:
@@ -145,9 +308,15 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
             )
 
     def fail(self, job: Job, retry_delay_seconds: int | None) -> None:
-        """Mark a job as failed or make it available again after a delay."""
-        state = "failed" if retry_delay_seconds is None else "queued"
+        """Mark a job as failed, supersede it if a newer revision exists, or schedule a retry."""
         with self._connect() as db:
+            if retry_delay_seconds is not None and self._has_newer_review_job(db, job):
+                db.execute(
+                    "UPDATE jobs SET state = 'done' WHERE project_id = ? AND key = ?",
+                    (job.project_id, job.key),
+                )
+                return
+            state = "failed" if retry_delay_seconds is None else "queued"
             db.execute(
                 "UPDATE jobs SET state = ?, available_at = ? WHERE project_id = ? AND key = ?",
                 (
@@ -159,8 +328,14 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
             )
 
     def queue_failure_comment(self, job: Job, reason: str) -> None:
-        """Reuse the job entry to post a failure comment with fresh attempts."""
+        """Reuse the job entry to post a failure comment unless superseded."""
         with self._connect() as db:
+            if self._has_newer_review_job(db, job):
+                db.execute(
+                    "UPDATE jobs SET state = 'done' WHERE project_id = ? AND key = ?",
+                    (job.project_id, job.key),
+                )
+                return
             db.execute(
                 """
                 UPDATE jobs SET state = 'queued', attempts = 0, available_at = ?, failure_reason = ?
@@ -215,6 +390,77 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
         """Record that the plan has been fully published."""
         with self._connect() as db:
             db.execute("UPDATE reviews SET done = 1 WHERE key = ?", (key,))
+
+    def review_chunk(self, key: str, chunk_index: int) -> StoredChunk | None:
+        """Load a saved review part and rebuild its comment locations."""
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT plan, done FROM review_chunks WHERE review_key = ? AND chunk_index = ?",
+                (key, chunk_index),
+            ).fetchone()
+        if row is None:
+            return None
+        data = json.loads(row[0])
+        notes = [
+            Note(
+                item["body"],
+                decode_position(item["position"]) if item["position"] else None,
+                item.get("inline_suggestion"),
+            )
+            for item in data["findings"]
+        ]
+        digests = [FindingDigest(**item) for item in data.get("digests", [])]
+        plan = ChunkPlan(
+            findings=notes,
+            summary=data["summary"],
+            verdict=data["verdict"],
+            limitations=data.get("limitations", []),
+            severity_counts=data.get("severity_counts", {}),
+            digests=digests,
+        )
+        return StoredChunk(plan, bool(row[1]))
+
+    def save_review_chunk(self, key: str, chunk_index: int, plan: ChunkPlan) -> None:
+        """Save one review part's verified notes before publishing them."""
+        data = {
+            "findings": [
+                {
+                    "body": note.body,
+                    "position": encode_position(note.position)
+                    if note.position
+                    else None,
+                    "inline_suggestion": note.inline_suggestion,
+                }
+                for note in plan.findings
+            ],
+            "summary": plan.summary,
+            "verdict": plan.verdict,
+            "limitations": plan.limitations,
+            "severity_counts": plan.severity_counts,
+            "digests": [
+                {
+                    "path": digest.path,
+                    "side": digest.side,
+                    "line": digest.line,
+                    "severity": digest.severity,
+                    "title": digest.title,
+                }
+                for digest in plan.digests
+            ],
+        }
+        with self._connect() as db:
+            db.execute(
+                "INSERT INTO review_chunks (review_key, chunk_index, plan) VALUES (?, ?, ?)",
+                (key, chunk_index, json.dumps(data)),
+            )
+
+    def complete_review_chunk(self, key: str, chunk_index: int) -> None:
+        """Record that one review part's findings have been published."""
+        with self._connect() as db:
+            db.execute(
+                "UPDATE review_chunks SET done = 1 WHERE review_key = ? AND chunk_index = ?",
+                (key, chunk_index),
+            )
 
 
 class SqliteProjectMemoryRepository(ProjectMemoryRepository):

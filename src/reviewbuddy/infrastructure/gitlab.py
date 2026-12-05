@@ -4,12 +4,18 @@ import re
 from collections.abc import Iterator
 from datetime import datetime
 from typing import Annotated, Any
+from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel, PositiveInt, StringConstraints, field_validator
 
 from ..application.ports import MergeRequestUnavailable, RemoteRequestError
-from ..application.publication import Note
+from ..application.publication import (
+    REVIEW_STARTED_HEADING,
+    REVIEW_SUMMARY_PREFIX,
+    Note,
+    OpenReviewNote,
+)
 from ..domain.merge_requests import COMMIT_SHA_PATTERN, DiffRefs, MergeRequest, Project
 from .diff_position import encode_position
 
@@ -139,6 +145,35 @@ class GitLabGateway:
             raise ValueError("GitLab returned an unexpected project")
         return Project(project.id, project.path_with_namespace, project.namespace.id)
 
+    def project_id_by_path(self, path: str) -> int:
+        """Resolve a same-instance project path to its numeric ID."""
+        project = _ProjectResponse.model_validate(
+            self._get(f"projects/{quote(path, safe='')}")
+        )
+        if project.path_with_namespace.casefold() != path.casefold():
+            raise MergeRequestUnavailable(404)
+        return project.id
+
+    def upsert_compatibility_note(self, project_id: int, iid: int, body: str) -> None:
+        """Update the owner's existing bot-authored report or create it once."""
+        if self.user_id is None:
+            self.user_id = int(self._get("user")["id"])
+        marker = "<!-- reviewbuddy-compatibility -->"
+        body = f"{body}\n\n{marker}"
+        path = f"{self._mr_path(project_id, iid)}/notes"
+        for note in self._pages(path):
+            if note["author"]["id"] == self.user_id and note["body"].endswith(
+                f"\n\n{marker}"
+            ):
+                if note["body"] != body:
+                    self._check_status(
+                        self.client.put(
+                            f"{path}/{int(note['id'])}", json={"body": body}
+                        )
+                    )
+                return
+        self._check_status(self.client.post(path, json={"body": body}))
+
     def merge_request(self, project_id: int, iid: int) -> MergeRequest:
         """Read the requested merge request and its current revision."""
         mr = _MergeRequestResponse.model_validate(
@@ -219,6 +254,40 @@ class GitLabGateway:
             for match in MARKER.finditer(note["body"])
         }
 
+    def open_review_notes(self, project_id: int, iid: int) -> list[OpenReviewNote]:
+        """Return unresolved ReviewBuddy notes on the merge request."""
+        if self.user_id is None:
+            self.user_id = int(self._get("user")["id"])
+        notes: list[OpenReviewNote] = []
+        for discussion in self._pages(f"{self._mr_path(project_id, iid)}/discussions"):
+            raw_id = discussion.get("id")
+            discussion_id = str(raw_id) if raw_id is not None else None
+            for note in discussion["notes"]:
+                if note["author"]["id"] != self.user_id:
+                    continue
+                if note.get("resolved"):
+                    continue
+                if MARKER.search(note["body"]):
+                    notes.append(
+                        OpenReviewNote(
+                            body=note["body"],
+                            discussion_id=discussion_id,
+                            resolvable=bool(note.get("resolvable", False)),
+                        )
+                    )
+        return notes
+
+    def resolve_discussion(self, project_id: int, iid: int, discussion_id: str) -> bool:
+        """Resolve an open merge request discussion thread."""
+        response = self.client.put(
+            f"{self._mr_path(project_id, iid)}/discussions/{quote(discussion_id, safe='')}",
+            json={"resolved": True},
+        )
+        if response.status_code in {400, 403, 404, 405, 409, 422}:
+            return False
+        self._check_status(response)
+        return True
+
     def publish(self, project_id: int, iid: int, note: Note, marker: str) -> None:
         """Post a marked comment and try to attach it to the changed line.
 
@@ -243,6 +312,43 @@ class GitLabGateway:
             # A large or renamed diff can have no matching GitLab line even when it exists locally.
             body += "\n\nGitLab could not attach this finding to the diff."
         self._check_status(self.client.post(f"{path}/notes", json={"body": body}))
+
+    def prune_review_comments(self, project_id: int, iid: int, marker: str) -> None:
+        """Delete standalone start notes and summaries older than the newest summary."""
+        if self.user_id is None:
+            self.user_id = int(self._get("user")["id"])
+        path = f"{self._mr_path(project_id, iid)}/notes"
+        review_notes: dict[int, bool] = {}
+        replacement_visible = False
+        for note in self._pages(path, sort="desc", order_by="created_at"):
+            if (
+                note["author"]["id"] != self.user_id
+                or note.get("system")
+                or note.get("type") is not None
+            ):
+                continue
+            body = note["body"]
+            is_summary = body.startswith(REVIEW_SUMMARY_PREFIX)
+            if not is_summary and not body.startswith(f"{REVIEW_STARTED_HEADING}\n"):
+                continue
+            match = MARKER.fullmatch(body.rpartition("\n")[2])
+            if not match or not match[1].endswith(":0"):
+                continue
+            review_notes[int(note["id"])] = is_summary
+            if is_summary and match[1] == marker:
+                replacement_visible = True
+
+        # Wait until the replacement is visible and finish paging before deleting.
+        if not replacement_visible:
+            return
+        newest_summary = next(
+            note_id for note_id, is_summary in review_notes.items() if is_summary
+        )
+        note_ids = list(review_notes)
+        for note_id in note_ids[note_ids.index(newest_summary) + 1 :]:
+            response = self.client.delete(f"{path}/{note_id}")
+            if response.status_code != 404:
+                self._check_status(response)
 
     def approve(self, project_id: int, iid: int, head: str) -> bool:
         """Request approval for the reviewed commit and report whether it was accepted."""

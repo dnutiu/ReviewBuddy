@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Protocol
 
-from .publication import PublicationPlan
+from .publication import ChunkPlan, PublicationPlan
 
 
 @dataclass(frozen=True)
@@ -17,12 +17,58 @@ class Job:
     attempts: int
     failure_reason: str | None = None
 
+    @property
+    def compatibility(self) -> bool:
+        return self.key.startswith("compatibility:")
+
+
+MergeRequestId = tuple[int, int]
+
+
+@dataclass(frozen=True)
+class CompatibilityReport:
+    """Keep the rendered note so a retry can resume publication."""
+
+    revision: str
+    body: str
+    published: bool
+
+
+class CompatibilityRepository(Protocol):
+    """Track declarations, their companions, and the latest report."""
+
+    def compatibility_owners(self, member: MergeRequestId) -> set[MergeRequestId]: ...
+
+    def active_compatibility_owners(self) -> list[MergeRequestId]: ...
+
+    def track_compatibility(
+        self, owner: MergeRequestId, members: set[MergeRequestId], *, active: bool
+    ) -> None: ...
+
+    def compatibility_report(
+        self, owner: MergeRequestId
+    ) -> CompatibilityReport | None: ...
+
+    def save_compatibility_report(
+        self, owner: MergeRequestId, report: CompatibilityReport
+    ) -> None: ...
+
+    def queue_compatibility_scan(self, owner: MergeRequestId) -> bool: ...
+
 
 @dataclass(frozen=True)
 class StoredReview:
     """Pair a saved publication plan with its completion state."""
 
     plan: PublicationPlan
+    completed: bool
+
+
+@dataclass(frozen=True)
+class StoredChunk:
+    """Pair a saved review part plan with its publication completion state."""
+
+    plan: ChunkPlan
     completed: bool
 
 
@@ -71,6 +117,18 @@ class ReviewPlanRepository(Protocol):
 
     def complete_review(self, key: str) -> None:
         """Mark a saved plan as fully published."""
+        ...
+
+    def review_chunk(self, key: str, chunk_index: int) -> StoredChunk | None:
+        """Look up a saved review part and its publication state."""
+        ...
+
+    def save_review_chunk(self, key: str, chunk_index: int, plan: ChunkPlan) -> None:
+        """Store one review part's findings before publishing them."""
+        ...
+
+    def complete_review_chunk(self, key: str, chunk_index: int) -> None:
+        """Mark one review part as fully published."""
         ...
 
 

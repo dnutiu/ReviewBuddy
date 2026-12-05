@@ -3,17 +3,42 @@
 import hashlib
 import json
 import logging
+import time
 
 from ..domain.merge_requests import DiffRefs, MergeRequest, Project
-from ..domain.reviews import ReviewResult, evaluate_review
+from ..domain.reviews import (
+    MAX_FILE_PATCH_BYTES,
+    MAX_REVIEW_PARTS,
+    FileSummary,
+    FindingDigest,
+    Patch,
+    ReviewDecision,
+    ReviewPart,
+    ReviewPartContext,
+    ReviewResult,
+    evaluate_review,
+    split_patch,
+)
 from .ports import (
     CodeCheckout,
     MergeRequestGateway,
     MergeRequestUnavailable,
     ReviewEngine,
     ReviewFailure,
+    SourceRevision,
 )
-from .publication import Note, PublicationPlan, failure_note, plan_publication
+from .publication import (
+    ChunkPlan,
+    Note,
+    PublicationPlan,
+    combine_chunk_publications,
+    failure_note,
+    finding_fingerprint,
+    plan_chunk_publication,
+    plan_publication,
+    started_note,
+    summary_with_open_findings,
+)
 from .repositories import Job, ProjectMemoryRepository, ReviewPlanRepository
 
 # Log review outcomes and merge requests that no longer need a review.
@@ -43,6 +68,16 @@ def _review_scope(
     return namespace, hashlib.sha256(json.dumps(version).encode()).hexdigest()
 
 
+def _started_marker(key: str) -> str:
+    """Build the marker for a review-started comment on one exact diff."""
+    return hashlib.sha256(f"started:{key}".encode()).hexdigest() + ":0"
+
+
+def _part_scope_key(key: str, part_index: int) -> str:
+    """Derive a deterministic 64-hex marker prefix for one review part."""
+    return hashlib.sha256(f"{key}:part:{part_index}".encode()).hexdigest()
+
+
 def report_review_failure(
     merge_requests: MergeRequestGateway,
     plans: ReviewPlanRepository,
@@ -52,8 +87,7 @@ def report_review_failure(
 ) -> None:
     """Post one failure comment if the revision still needs a review.
 
-    Check whether the revision is current, already reviewed, or already has
-    a failure comment before posting.
+    Check whether the revision is current or already has a summary or failure comment.
     """
     marker = (
         hashlib.sha256(
@@ -65,12 +99,15 @@ def report_review_failure(
         mr = merge_requests.merge_request(job.project_id, job.iid)
         if not mr.reviewable or mr.sha != job.head:
             return
+        summary_marker = None
         if mr.diff_refs:
             project = merge_requests.project(job.project_id)
             _, key = _review_scope(origin, project, mr, mr.diff_refs)
             if (stored := plans.review(key)) and stored.completed:
                 return
-        if marker in merge_requests.published_markers(job.project_id, job.iid):
+            summary_marker = f"{key}:0"
+        published = merge_requests.published_markers(job.project_id, job.iid)
+        if marker in published or summary_marker in published:
             return
         current = merge_requests.merge_request(job.project_id, job.iid)
         if current.reviewable and current.sha == job.head:
@@ -98,6 +135,7 @@ class ReviewMergeRequest:
         memory: ProjectMemoryRepository,
         origin: str,
         auto_approve: bool,
+        part_bytes: int = 120_000,
     ):
         """Store the services and settings used for each review."""
         self.merge_requests = merge_requests
@@ -107,6 +145,7 @@ class ReviewMergeRequest:
         self.memory = memory
         self.origin = origin
         self.auto_approve = auto_approve
+        self.part_bytes = part_bytes
 
     def run(self, job: Job) -> None:
         """Process one queued review and remember the outcome after publishing."""
@@ -132,13 +171,32 @@ class ReviewMergeRequest:
         if stored and stored.completed:
             return
 
+        published_findings = 0
+        current_fingerprints: set[tuple[str, str]] | None = None
         if stored:
             plan = stored.plan
+            published_findings = len(plan.findings)
+            if plan.findings or plan.verdict == "clean":
+                current_fingerprints = {
+                    fp
+                    for note in plan.findings
+                    if (fp := finding_fingerprint(note.body)) is not None
+                }
         else:
-            plan = self._plan(project, mr, refs, namespace)
+            result = self._run_review_parts(job, project, mr, refs, namespace, key)
+            if result is None:
+                return
+            plan, published_findings, current_fingerprints = result
             self.plans.save_review(key, plan)
 
-        if not self._publish(job, refs, mr.target_branch, key, plan):
+        if not self._publish(
+            job,
+            refs,
+            mr.target_branch,
+            key,
+            plan,
+            current_fingerprints=current_fingerprints,
+        ):
             return
 
         self.memory.record(
@@ -146,7 +204,7 @@ class ReviewMergeRequest:
             project.id,
             project.path_with_namespace,
             f"MR !{job.iid}, commit {refs.head_sha[:12]}, base {refs.base_sha[:12]}: "
-            f"{plan.verdict}, {len(plan.findings)} published findings.",
+            f"{plan.verdict}, {published_findings} published findings.",
         )
         self.plans.complete_review(key)
         logger.info(
@@ -157,20 +215,266 @@ class ReviewMergeRequest:
             plan.verdict,
         )
 
-    def _plan(
-        self, project: Project, mr: MergeRequest, refs: DiffRefs, namespace: str
-    ) -> PublicationPlan:
-        """Check out the code, review the patch, and prepare the notes."""
-        with self.checkout.checkout(project, mr.iid, refs) as source:
-            patch = source.patch()
-            if any(file.patch for file in patch.files):
-                history = self.memory.recall(namespace, project.id)
-                result = self.engine.review(project, mr, source, patch, history)
-            else:
-                result = ReviewResult("incomplete", "", [])
-        return plan_publication(
-            evaluate_review(result, patch, refs), refs, self.auto_approve
+    def _announce_started(
+        self, job: Job, refs: DiffRefs, key: str, patch: Patch, parts: int
+    ) -> None:
+        """Post one start comment for this diff unless it was already announced."""
+        marker = _started_marker(key)
+        published = self.merge_requests.published_markers(job.project_id, job.iid)
+        if marker in published or f"{key}:0" in published:
+            return
+        estimated: str | None = None
+        if parts > 0:
+            estimator = getattr(self.engine, "estimate_duration", None)
+            if callable(estimator):
+                result = estimator(
+                    files_changed=len(patch.files),
+                    lines_added=sum(len(file.additions) for file in patch.files),
+                    lines_removed=sum(len(file.removals) for file in patch.files),
+                    patch_bytes=sum(
+                        len(file.patch.encode("utf-8")) for file in patch.files
+                    ),
+                    parts=parts,
+                )
+                if isinstance(result, str) and result.strip():
+                    estimated = result.strip()
+        self.merge_requests.publish(
+            job.project_id, job.iid, started_note(refs, estimated), marker
         )
+
+    def _run_review_parts(
+        self,
+        job: Job,
+        project: Project,
+        mr: MergeRequest,
+        refs: DiffRefs,
+        namespace: str,
+        key: str,
+    ) -> tuple[PublicationPlan, int, set[tuple[str, str]]] | None:
+        """Check out the revision and review it in one run or multiple bounded parts."""
+        started_at = time.monotonic()
+        with self.checkout.checkout(project, mr.iid, refs) as source:
+            patch = source.patch(max_file_bytes=MAX_FILE_PATCH_BYTES)
+            parts = split_patch(patch, self.part_bytes, max_parts=MAX_REVIEW_PARTS)
+            if parts is None:
+                raise ReviewFailure(
+                    f"Diff too large for review (exceeds {MAX_REVIEW_PARTS} parts).",
+                    retryable=False,
+                )
+            self._announce_started(job, refs, key, patch, len(parts))
+            if not parts:
+                plan = plan_publication(
+                    evaluate_review(ReviewResult("incomplete", "", []), patch, refs),
+                    refs,
+                    self.auto_approve,
+                    duration_seconds=time.monotonic() - started_at,
+                )
+                return plan, len(plan.findings), set()
+            history = self.memory.recall(namespace, project.id)
+            if len(parts) == 1:
+                result = self.engine.review(project, mr, source, patch, history)
+                plan = plan_publication(
+                    evaluate_review(result, patch, refs),
+                    refs,
+                    self.auto_approve,
+                    duration_seconds=time.monotonic() - started_at,
+                )
+                fingerprints = {
+                    fp
+                    for note in plan.findings
+                    if (fp := finding_fingerprint(note.body)) is not None
+                }
+                return plan, len(plan.findings), fingerprints
+            return self._review_multiple_parts(
+                job=job,
+                project=project,
+                mr=mr,
+                refs=refs,
+                key=key,
+                source=source,
+                patch=patch,
+                parts=parts,
+                history=history,
+                started_at=started_at,
+            )
+
+    def _review_multiple_parts(
+        self,
+        *,
+        job: Job,
+        project: Project,
+        mr: MergeRequest,
+        refs: DiffRefs,
+        key: str,
+        source: SourceRevision,
+        patch: Patch,
+        parts: list[ReviewPart],
+        history: list[str],
+        started_at: float,
+    ) -> tuple[PublicationPlan, int, set[tuple[str, str]]] | None:
+        """Review each part in a fresh model run, saving and posting findings as each finishes."""
+        changed_files = [
+            FileSummary(
+                old_path=file.old_path,
+                new_path=file.new_path,
+                additions=len(file.additions),
+                removals=len(file.removals),
+                has_patch=bool(file.patch),
+            )
+            for file in patch.files
+        ]
+        validation_patch = Patch(files=patch.files, limitations=[])
+        prior_digests: list[FindingDigest] = []
+        seen_keys: set[tuple[str, str, int, str]] = set()
+        chunk_plans: list[ChunkPlan] = []
+
+        for part in parts:
+            part_key = _part_scope_key(key, part.index)
+            stored_chunk = self.plans.review_chunk(key, part.index)
+            if stored_chunk is None:
+                if part.index > 1 and not self._current(job, refs, mr.target_branch):
+                    return None
+                part_patch = Patch(files=part.files, limitations=patch.limitations)
+                part_context = ReviewPartContext(
+                    index=part.index,
+                    total=part.total,
+                    changed_files=changed_files,
+                    prior_findings=list(prior_digests),
+                )
+                result = self.engine.review(
+                    project,
+                    mr,
+                    source,
+                    part_patch,
+                    history,
+                    part_context=part_context,
+                )
+                decision = evaluate_review(result, validation_patch, refs)
+                unique_findings = [
+                    verified
+                    for verified in decision.findings
+                    if (
+                        verified.finding.path,
+                        verified.finding.side,
+                        verified.finding.line,
+                        verified.finding.title.casefold().strip(),
+                    )
+                    not in seen_keys
+                ]
+                deduped = ReviewDecision(
+                    decision.verdict,
+                    unique_findings,
+                    decision.summary,
+                    decision.limitations,
+                )
+                chunk_plan = plan_chunk_publication(deduped, refs)
+                self.plans.save_review_chunk(key, part.index, chunk_plan)
+            else:
+                chunk_plan = stored_chunk.plan
+
+            if stored_chunk is None or not stored_chunk.completed:
+                if not self._publish_notes(
+                    job, refs, mr.target_branch, part_key, chunk_plan.findings
+                ):
+                    return None
+                self.plans.complete_review_chunk(key, part.index)
+
+            for digest in chunk_plan.digests:
+                prior_digests.append(digest)
+                seen_keys.add(
+                    (
+                        digest.path,
+                        digest.side,
+                        digest.line,
+                        digest.title.casefold().strip(),
+                    )
+                )
+            chunk_plans.append(chunk_plan)
+
+        total_findings = sum(len(chunk.findings) for chunk in chunk_plans)
+        fingerprints = {
+            fp
+            for chunk in chunk_plans
+            for note in chunk.findings
+            if (fp := finding_fingerprint(note.body)) is not None
+        }
+        plan = combine_chunk_publications(
+            chunk_plans,
+            patch.limitations,
+            refs,
+            self.auto_approve,
+            duration_seconds=time.monotonic() - started_at,
+        )
+        return plan, total_findings, fingerprints
+
+    def _open_finding_fingerprints(
+        self, project_id: int, iid: int
+    ) -> set[tuple[str, str]]:
+        """Collect normalized (location, title) keys of unresolved ReviewBuddy findings."""
+        return {
+            fingerprint
+            for note in self.merge_requests.open_review_notes(project_id, iid)
+            if (fingerprint := finding_fingerprint(note.body)) is not None
+        }
+
+    def _resolve_fixed_threads(
+        self,
+        job: Job,
+        refs: DiffRefs,
+        target_branch: str,
+        plan: PublicationPlan,
+        current_fingerprints: set[tuple[str, str]] | None,
+    ) -> bool:
+        """Resolve open ReviewBuddy finding threads that no longer appear in a complete review."""
+        if plan.verdict == "incomplete" or current_fingerprints is None:
+            return True
+        to_resolve: list[str] = []
+        seen: set[str] = set()
+        for open_note in self.merge_requests.open_review_notes(job.project_id, job.iid):
+            if not open_note.resolvable or not open_note.discussion_id:
+                continue
+            if open_note.discussion_id in seen:
+                continue
+            fingerprint = finding_fingerprint(open_note.body)
+            if fingerprint is None:
+                continue
+            if plan.verdict == "clean" or fingerprint not in current_fingerprints:
+                seen.add(open_note.discussion_id)
+                to_resolve.append(open_note.discussion_id)
+        for discussion_id in to_resolve:
+            if not self._current(job, refs, target_branch):
+                return False
+            self.merge_requests.resolve_discussion(
+                job.project_id, job.iid, discussion_id
+            )
+        return True
+
+    def _publish_notes(
+        self,
+        job: Job,
+        refs: DiffRefs,
+        target_branch: str,
+        marker_prefix: str,
+        notes: list[Note],
+    ) -> bool:
+        """Post unpublished finding notes, skipping any already open in an unresolved thread."""
+        if not notes:
+            return True
+        published = self.merge_requests.published_markers(job.project_id, job.iid)
+        open_fingerprints = self._open_finding_fingerprints(job.project_id, job.iid)
+        for index, note in enumerate(notes, 1):
+            marker = f"{marker_prefix}:{index}"
+            if marker in published:
+                continue
+            fingerprint = finding_fingerprint(note.body)
+            if fingerprint is not None and fingerprint in open_fingerprints:
+                continue
+            if not self._current(job, refs, target_branch):
+                return False
+            self.merge_requests.publish(job.project_id, job.iid, note, marker)
+            if fingerprint is not None:
+                open_fingerprints.add(fingerprint)
+        return True
 
     def _current(
         self, job: Job, refs: DiffRefs, target_branch: str
@@ -186,41 +490,61 @@ class ReviewMergeRequest:
         target_branch: str,
         key: str,
         plan: PublicationPlan,
+        *,
+        current_fingerprints: set[tuple[str, str]] | None = None,
     ) -> bool:
-        """Post missing notes and optionally approve the current revision.
+        """Publish the review and remove superseded review status comments.
 
-        Check the revision again before each write. Use existing note markers
-        to pick up where an earlier attempt left off.
+        Check the revision before publishing or approving. Use existing note
+        markers to resume interrupted publication and skip findings with an
+        open ReviewBuddy thread on the merge request.
         """
         published = self.merge_requests.published_markers(job.project_id, job.iid)
+        open_fingerprints = (
+            self._open_finding_fingerprints(job.project_id, job.iid)
+            if plan.findings
+            else set()
+        )
         for index, note in enumerate(plan.findings, 1):
             marker = f"{key}:{index}"
             if marker in published:
                 continue
+            fingerprint = finding_fingerprint(note.body)
+            if fingerprint is not None and fingerprint in open_fingerprints:
+                continue
             if not self._current(job, refs, target_branch):
                 return False
             self.merge_requests.publish(job.project_id, job.iid, note, marker)
+            if fingerprint is not None:
+                open_fingerprints.add(fingerprint)
+
+        if not self._resolve_fixed_threads(
+            job, refs, target_branch, plan, current_fingerprints
+        ):
+            return False
 
         marker = f"{key}:0"
-        if marker in published:
-            return True
-
-        current = self._current(job, refs, target_branch)
-        if not current:
-            return False
-        summary = plan.summary
-        if plan.approve and self.auto_approve:
-            if current.approval_pending:
-                raise DiffPending("GitLab is still preparing the revision for approval")
-            approved = self.merge_requests.approve(
-                job.project_id, job.iid, refs.head_sha
-            )
-            if not self._current(job, refs, target_branch):
+        if marker not in published:
+            open_notes = self.merge_requests.open_review_notes(job.project_id, job.iid)
+            summary, open_finding_count = summary_with_open_findings(plan, open_notes)
+            current = self._current(job, refs, target_branch)
+            if not current:
                 return False
-            summary += (
-                "\n\n✅ I approved this revision."
-                if approved
-                else "\n\nGitLab declined the approval. Please check the approval rules."
-            )
-        self.merge_requests.publish(job.project_id, job.iid, Note(summary), marker)
+            if plan.approve and self.auto_approve and not open_finding_count:
+                if current.approval_pending:
+                    raise DiffPending(
+                        "GitLab is still preparing the revision for approval"
+                    )
+                approved = self.merge_requests.approve(
+                    job.project_id, job.iid, refs.head_sha
+                )
+                if not self._current(job, refs, target_branch):
+                    return False
+                summary += (
+                    "\n\n✅ I approved this revision."
+                    if approved
+                    else "\n\nGitLab declined the approval. Please check the approval rules."
+                )
+            self.merge_requests.publish(job.project_id, job.iid, Note(summary), marker)
+        self.merge_requests.prune_review_comments(job.project_id, job.iid, marker)
         return True

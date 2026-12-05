@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from reviewbuddy.application.ports import MergeRequestUnavailable, RemoteRequestError
-from reviewbuddy.application.publication import Note
+from reviewbuddy.application.publication import Note, OpenReviewNote
 from reviewbuddy.domain.reviews import DiffPosition
 
 
@@ -126,6 +126,73 @@ def test_published_markers_only_count_notes_from_the_service_account(gitlab_gate
     assert sum(request.url.path.endswith("/user") for request in requests) == 1
 
 
+def test_open_review_notes_returns_only_unresolved_service_account_notes(
+    gitlab_gateway,
+):
+    marker_key = "b" * 64
+    open_body = (
+        f"**🔴 [HIGH]** Bug\n\n**Location** a.py\n\n<!-- reviewbuddy:{marker_key}:1 -->"
+    )
+    resolved_body = f"**🔴 [HIGH]** Fixed\n\n**Location** b.py\n\n<!-- reviewbuddy:{marker_key}:2 -->"
+    other_body = f"**🔴 [HIGH]** Other\n\n**Location** c.py\n\n<!-- reviewbuddy:{marker_key}:3 -->"
+
+    def respond(request):
+        if request.url.path.endswith("/user"):
+            return httpx.Response(200, json={"id": 10})
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "id": "disc-1",
+                    "notes": [
+                        {
+                            "author": {"id": 10},
+                            "resolvable": True,
+                            "resolved": False,
+                            "body": open_body,
+                        },
+                        {
+                            "author": {"id": 10},
+                            "resolvable": True,
+                            "resolved": True,
+                            "body": resolved_body,
+                        },
+                        {
+                            "author": {"id": 20},
+                            "resolvable": True,
+                            "resolved": False,
+                            "body": other_body,
+                        },
+                        {
+                            "author": {"id": 10},
+                            "resolvable": False,
+                            "resolved": False,
+                            "body": "Plain note",
+                        },
+                    ],
+                }
+            ],
+        )
+
+    assert gitlab_gateway(respond).open_review_notes(42, 3) == [
+        OpenReviewNote(body=open_body, discussion_id="disc-1", resolvable=True)
+    ]
+
+
+@pytest.mark.parametrize(("status", "expected"), [(200, True), (404, False)])
+def test_resolve_discussion_marks_thread_resolved(gitlab_gateway, status, expected):
+    def respond(request):
+        assert request.method == "PUT"
+        assert (
+            request.url.path
+            == "/api/v4/projects/42/merge_requests/3/discussions/disc-1"
+        )
+        assert json.loads(request.content) == {"resolved": True}
+        return httpx.Response(status)
+
+    assert gitlab_gateway(respond).resolve_discussion(42, 3, "disc-1") is expected
+
+
 @pytest.mark.parametrize(
     ("status", "side"), [(201, "old"), (201, "new"), (400, "new"), (422, "old")]
 )
@@ -191,6 +258,73 @@ def test_inline_publication_does_not_fall_back_on_server_failure(gitlab_gateway,
     assert len(requests) == 1
 
 
+@pytest.mark.parametrize("replacement", ["a", "b", "f"])
+def test_prune_review_comments_removes_completed_review_starts_and_older_summaries(
+    gitlab_gateway, replacement
+):
+    path = "/api/v4/projects/42/merge_requests/3/notes"
+    newest = "**📝 ReviewBuddy · No actionable findings**"
+    older = "**📝 ReviewBuddy · 2 actionable findings**"
+    started = "**👀 ReviewBuddy · Review started**"
+
+    def note(note_id, heading, key, *, author=10, index=0, **fields):
+        return {
+            "id": note_id,
+            "author": {"id": author},
+            "body": f"{heading}\n\n<!-- reviewbuddy:{key * 64}:{index} -->",
+            **fields,
+        }
+
+    pages = {
+        "1": [
+            note(21, started, "f"),  # A newer review has started.
+            note(20, newest, "a", author=11),
+            note(19, newest, "a"),
+            note(18, started, "c"),
+            note(17, older, "b"),
+        ],
+        "2": [
+            note(21, started, "f"),
+            note(19, newest, "a"),  # Offset pagination can repeat a note.
+            note(16, "**⚠️ ReviewBuddy · Review failed**", "d"),
+            note(15, "**📝 ReviewBuddy · Review incomplete**", "e"),
+            note(14, older, "b", type="DiscussionNote"),
+            note(13, older, "b", system=True),
+            note(12, "**💡 [LOW]** A finding", "b", index=1),
+            note(11, older, "b", index=1),
+            {"id": 10, "author": {"id": 10}, "body": older},
+            note(9, started, "d"),
+            note(8, started, "c", author=11),
+        ],
+    }
+    visited = []
+    deleted = []
+
+    def respond(request):
+        if request.url.path == "/api/v4/user":
+            return httpx.Response(200, json={"id": 10})
+        if request.method == "GET":
+            assert request.url.path == path
+            assert request.url.params["sort"] == "desc"
+            assert request.url.params["order_by"] == "created_at"
+            page = request.url.params["page"]
+            visited.append(page)
+            headers = {"X-Next-Page": "2"} if page == "1" else {}
+            return httpx.Response(200, json=pages[page], headers=headers)
+
+        assert request.method == "DELETE"
+        assert visited == ["1", "2"]
+        assert request.url.path.startswith(f"{path}/")
+        note_id = int(request.url.path.rsplit("/", 1)[1])
+        deleted.append(note_id)
+        return httpx.Response(404 if note_id == 17 else 204)
+
+    gitlab_gateway(respond).prune_review_comments(42, 3, f"{replacement * 64}:0")
+
+    assert visited == ["1", "2"]
+    assert deleted == ([] if replacement == "f" else [18, 17, 15, 9])
+
+
 @pytest.mark.parametrize(("status", "approved"), [(201, True), (409, False)])
 def test_approval_submits_the_exact_reviewed_commit(
     gitlab_gateway, refs, status, approved
@@ -202,3 +336,64 @@ def test_approval_submits_the_exact_reviewed_commit(
         return httpx.Response(status)
 
     assert gitlab_gateway(respond).approve(42, 3, refs.head_sha) is approved
+
+
+def test_compatibility_upsert_updates_only_the_bot_note(gitlab_gateway):
+    marker = "<!-- reviewbuddy-compatibility -->"
+    notes = [{"id": 1, "author": {"id": 2}, "body": f"Impostor\n\n{marker}"}]
+    writes = []
+
+    def respond(request):
+        path = request.url.path
+        if path == "/api/v4/user":
+            return httpx.Response(200, json={"id": 7})
+        if request.method == "GET":
+            assert path == "/api/v4/projects/42/merge_requests/3/notes"
+            return httpx.Response(200, json=notes)
+        writes.append((request.method, path))
+        data = json.loads(request.content)
+        if request.method == "POST":
+            notes.append({"id": 5, "author": {"id": 7}, **data})
+        else:
+            assert path.endswith("/5")
+            notes[1].update(data)
+        return httpx.Response(200)
+
+    gateway = gitlab_gateway(respond)
+    gateway.upsert_compatibility_note(42, 3, "Initial report")
+    # Rediscover the note after restarting with a fresh gateway.
+    gateway = gitlab_gateway(respond)
+    gateway.upsert_compatibility_note(42, 3, "Initial report")
+    gateway.upsert_compatibility_note(42, 3, "New report")
+    assert [method for method, _ in writes] == ["POST", "PUT"]
+    assert notes[0]["body"].startswith("Impostor")
+    assert notes[1]["body"] == f"New report\n\n{marker}"
+
+
+def test_compatibility_retry_can_duplicate_a_marker_after_a_late_post(gitlab_gateway):
+    pending = []
+    notes = []
+
+    def respond(request):
+        if request.url.path == "/api/v4/user":
+            return httpx.Response(200, json={"id": 7})
+        if request.method == "GET":
+            return httpx.Response(200, json=notes)
+
+        assert request.method == "POST"
+        note = {"author": {"id": 7}, **json.loads(request.content)}
+        if not pending:
+            pending.append({"id": 1, **note})
+            raise httpx.ReadTimeout("GitLab has not replied", request=request)
+        notes.extend([pending.pop(), {"id": 2, **note}])
+        return httpx.Response(201)
+
+    gateway = gitlab_gateway(respond)
+    with pytest.raises(httpx.ReadTimeout):
+        gateway.upsert_compatibility_note(42, 3, "Initial report")
+    gateway.upsert_compatibility_note(42, 3, "Initial report")
+
+    assert [note["id"] for note in notes] == [1, 2]
+    assert all(
+        note["body"].endswith("<!-- reviewbuddy-compatibility -->") for note in notes
+    )

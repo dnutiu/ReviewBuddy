@@ -6,8 +6,9 @@ from unittest.mock import Mock, patch
 import httpx
 import pytest
 
-from reviewbuddy.application.ports import RemoteRequestError
+from reviewbuddy.application.ports import RemoteRequestError, ReviewFailure
 from reviewbuddy.application.repositories import Job
+from reviewbuddy.application.worker import JobFailure
 from reviewbuddy.infrastructure.git import merge_request_lock_path
 from reviewbuddy.infrastructure.review_task import ReviewTask
 from reviewbuddy.infrastructure.sqlite import SqliteProjectMemoryRepository
@@ -64,3 +65,27 @@ def test_review_task_closes_failed_gitlab_connections(
 
     assert result == message
     gateway.close.assert_called_once()
+
+
+@pytest.mark.parametrize(("attempts", "retrying"), [(1, False), (2, True)])
+def test_worker_uses_retry_prompt_after_first_attempt(task, refs, attempts, retrying):
+    with (
+        patch("reviewbuddy.infrastructure.review_task.GitLabGateway"),
+        patch("reviewbuddy.infrastructure.review_task.ReviewMergeRequest"),
+        patch("reviewbuddy.infrastructure.review_task.AgnoReviewEngine") as engine,
+    ):
+        assert task(Job("delivery", 42, 3, refs.head_sha, attempts)) is None
+
+    engine.assert_called_once_with(task.settings, "test-key", retrying=retrying)
+
+
+def test_review_task_returns_non_retryable_failure_for_oversized_diffs(task, refs):
+    reason = "Diff too large for the configured model context."
+    with patch.object(
+        ReviewTask,
+        "_review_or_comment",
+        side_effect=ReviewFailure(reason, retryable=False),
+    ):
+        result = task(Job("delivery", 42, 3, refs.head_sha, 1))
+
+    assert result == JobFailure(reason, retryable=False)

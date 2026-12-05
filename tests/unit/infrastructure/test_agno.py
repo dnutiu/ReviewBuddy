@@ -1,8 +1,10 @@
 """Verify how model context, structured output, and errors cross the adapter."""
 
 import json
+import logging
 from dataclasses import asdict, replace
 from types import SimpleNamespace
+from typing import get_args
 from unittest.mock import Mock, patch
 
 import pytest
@@ -10,6 +12,7 @@ from agno.exceptions import ModelAuthenticationError, ModelProviderError
 from agno.models.anthropic import Claude
 from agno.models.aws import AwsBedrock
 from agno.models.azure import AzureOpenAI
+from agno.models.deepseek import DeepSeek
 from agno.models.google import Gemini
 from agno.models.mistral import MistralChat
 from agno.models.ollama import Ollama
@@ -20,19 +23,25 @@ from agno.run.base import RunStatus
 from botocore.exceptions import NoRegionError
 
 from reviewbuddy.application.ports import ReviewFailure, SourceRevision
-from reviewbuddy.config import ModelConfig
+from reviewbuddy.config import ModelConfig, ModelProvider
+from reviewbuddy.domain.compatibility import CompatibilityResult
 from reviewbuddy.domain.reviews import (
     CodeSuggestion,
     FileDiff,
+    FileSummary,
     Finding,
+    FindingDigest,
     Patch,
+    ReviewPartContext,
     ReviewResult,
 )
 from reviewbuddy.infrastructure.agno import (
     AgnoReviewEngine,
+    DurationEstimateResponse,
     FindingResponse,
     ReviewResponse,
     build_model,
+    effective_context_tokens,
 )
 
 
@@ -65,7 +74,13 @@ def test_model_factory_applies_provider_settings(
 def test_ollama_uses_the_configured_host_without_a_key(monkeypatch):
     monkeypatch.setenv("OLLAMA_HOST", "http://ollama:11434")
     monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
-    config = ModelConfig(provider="ollama", id="gpt-oss:20b", timeout_seconds=180)
+    config = ModelConfig(
+        provider="ollama",
+        id="gpt-oss:20b",
+        context_tokens=131_072,
+        max_output_tokens=16_000,
+        timeout_seconds=180,
+    )
 
     model = build_model(config, None)
 
@@ -74,7 +89,52 @@ def test_ollama_uses_the_configured_host_without_a_key(monkeypatch):
     assert model.host == "http://ollama:11434"
     assert model.timeout == 180
     assert model.api_key is None
+    assert model.options == {"num_predict": 16_000, "num_ctx": 131_072}
     assert model.supports_native_structured_outputs
+
+
+def test_deepseek_defaults_to_384k_output_and_1m_context():
+    config = ModelConfig(
+        provider="deepseek",
+        id="deepseek-v4-pro",
+        reasoning_effort="high",
+    )
+
+    model = build_model(config, "deepseek-key")
+
+    assert isinstance(model, DeepSeek)
+    assert model.max_tokens == 393_216
+    assert effective_context_tokens(config) == 1_000_000
+
+
+@pytest.mark.parametrize(
+    ("provider", "attr"),
+    [
+        ("openai", "max_output_tokens"),
+        ("anthropic", "max_tokens"),
+        ("google", "max_output_tokens"),
+        ("deepseek", "max_tokens"),
+        ("mistral", "max_tokens"),
+        ("xai", "max_completion_tokens"),
+        ("aws-bedrock", "max_tokens"),
+        ("openrouter", "max_tokens"),
+        ("azure-openai", "max_completion_tokens"),
+    ],
+)
+def test_all_providers_apply_configured_max_output_tokens(provider, attr, monkeypatch):
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com")
+    monkeypatch.setattr("reviewbuddy.infrastructure.agno.boto3.client", Mock())
+    config = ModelConfig(
+        provider=provider,
+        id="test-model",
+        context_tokens=200_000,
+        max_output_tokens=24_000,
+    )
+
+    model = build_model(config, "fake-key")
+
+    assert getattr(model, attr) == 24_000
+    assert effective_context_tokens(config) == 200_000
 
 
 def test_mistral_configures_sdk_timeout_in_milliseconds():
@@ -256,7 +316,11 @@ def test_engine_sends_bounded_review_context_and_converts_structured_findings(
 
     assert result == ReviewResult("findings", "One finding", [finding])
     options = agent.call_args.kwargs
-    assert options["tools"] == [source.read_file, source.list_files]
+    assert options["tools"] == [
+        source.read_file,
+        source.list_files,
+        source.read_patch,
+    ]
     assert options["tool_call_limit"] == 5
     assert options["output_schema"] is ReviewResponse
     assert "consecutive added lines" in options["instructions"][-1]
@@ -280,6 +344,8 @@ def test_engine_sends_bounded_review_context_and_converts_structured_findings(
     [
         (RunStatus.cancelled, ReviewResponse(verdict="clean", summary="", findings=[])),
         (RunStatus.completed, "Unstructured response"),
+        (RunStatus.completed, '{"verdict":"clean","summary":"Cut off","findings":['),
+        (RunStatus.completed, {"verdict": "clean"}),
     ],
 )
 def test_engine_requires_a_completed_structured_result(
@@ -301,6 +367,69 @@ def test_engine_requires_a_completed_structured_result(
         AgnoReviewEngine(make_settings(), "fake-key").review(
             project, merge_request, source, Patch(), []
         )
+
+
+@pytest.mark.parametrize("provider", get_args(ModelProvider))
+@pytest.mark.parametrize("compatibility", [False, True], ids=["individual", "group"])
+def test_empty_provider_reply_can_recover_on_the_next_attempt(
+    agent,
+    make_settings,
+    project,
+    merge_request,
+    source,
+    provider,
+    compatibility,
+    monkeypatch,
+):
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com")
+    monkeypatch.setattr("reviewbuddy.infrastructure.agno.boto3.client", Mock())
+    settings = make_settings(model={"provider": provider})
+    if compatibility:
+        content = '{"incomplete": false, "findings": []}'
+        expected = CompatibilityResult([], False)
+    else:
+        content = {"verdict": "clean", "summary": "Checked.", "findings": []}
+        expected = ReviewResult("clean", "Checked.", [])
+
+    def review(engine):
+        if compatibility:
+            return engine.review_compatibility([])
+        return engine.review(project, merge_request, source, Patch(), [])
+
+    agent.return_value.run.side_effect = [
+        SimpleNamespace(status=RunStatus.completed, content=" \n "),
+        SimpleNamespace(status=RunStatus.completed, content=content),
+    ]
+
+    with pytest.raises(ReviewFailure, match="empty JSON review response"):
+        review(AgnoReviewEngine(settings, "fake-key"))
+    agent.return_value.run.assert_called_once()
+
+    assert review(AgnoReviewEngine(settings, "fake-key", retrying=True)) == expected
+
+    first, retry = (call.kwargs for call in agent.call_args_list)
+    assert any("Example shape" in line for line in first["instructions"])
+    reminder = "keep the final JSON compact"
+    assert not any(reminder in line for line in first["instructions"])
+    assert any(reminder in line for line in retry["instructions"])
+    assert retry["structured_outputs"] is first["structured_outputs"]
+    assert retry["use_json_mode"] is first["use_json_mode"]
+
+
+def test_engine_accepts_a_complete_fenced_json_reply(
+    agent, make_settings, project, merge_request, source
+):
+    payload = '{"verdict":"incomplete","summary":"Missing context","findings":[]}'
+    agent.return_value.run.return_value = SimpleNamespace(
+        status=RunStatus.completed,
+        content=f"```json\n{payload}\n```",
+    )
+
+    result = AgnoReviewEngine(make_settings(), "fake-key").review(
+        project, merge_request, source, Patch(), []
+    )
+
+    assert result == ReviewResult("incomplete", "Missing context", [])
 
 
 @pytest.mark.parametrize(
@@ -333,3 +462,182 @@ def test_engine_reports_provider_errors_without_copying_provider_details(
         )
 
     assert str(error.value) == message
+
+
+def test_engine_rejects_diff_exceeding_configured_context_and_logs_error(
+    agent, make_settings, project, merge_request, source, caplog
+):
+    settings = make_settings(model={"context_tokens": 50})
+    large_patch = Patch([FileDiff("big.py", "big.py", "+" + "x" * 1000)])
+
+    with caplog.at_level(logging.ERROR), pytest.raises(ReviewFailure) as error:
+        AgnoReviewEngine(settings, "fake-key").review(
+            project, merge_request, source, large_patch, []
+        )
+
+    assert error.value.retryable is False
+    assert "Diff too large" in str(error.value)
+    agent.assert_not_called()
+    assert any(
+        record.levelno == logging.ERROR and "context_tokens" in record.message
+        for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize(
+    ("status_code", "provider_message"),
+    [
+        (400, "This model's maximum context length is 128000 tokens."),
+        (413, "Request payload too large."),
+    ],
+)
+def test_engine_maps_provider_context_errors_to_non_retryable_diff_too_large(
+    agent,
+    make_settings,
+    project,
+    merge_request,
+    source,
+    status_code,
+    provider_message,
+    caplog,
+):
+    agent.return_value.run.side_effect = ModelProviderError(
+        provider_message, status_code=status_code
+    )
+
+    with caplog.at_level(logging.ERROR), pytest.raises(ReviewFailure) as error:
+        AgnoReviewEngine(make_settings(), "fake-key").review(
+            project, merge_request, source, Patch(), []
+        )
+
+    assert error.value.retryable is False
+    assert "Diff too large" in str(error.value)
+    assert any(
+        record.levelno == logging.ERROR and provider_message in record.message
+        for record in caplog.records
+    )
+
+
+def test_engine_logs_error_diagnostics_on_empty_json_response(
+    agent, make_settings, project, merge_request, source, caplog
+):
+    agent.return_value.run.return_value = SimpleNamespace(
+        status=RunStatus.completed,
+        content="   ",
+        reasoning_content="thought " * 20,
+        metrics={"output_tokens": 12000},
+        tools=["read_file"],
+    )
+
+    with (
+        caplog.at_level(logging.ERROR),
+        pytest.raises(ReviewFailure, match="empty JSON review response"),
+    ):
+        AgnoReviewEngine(make_settings(), "fake-key").review(
+            project, merge_request, source, Patch(), []
+        )
+
+    assert any(
+        record.levelno == logging.ERROR
+        and "empty JSON review response" in record.message
+        and "reasoning_chars=160" in record.message
+        and "tool_calls=1" in record.message
+        for record in caplog.records
+    )
+
+
+def test_engine_includes_part_context_and_prior_findings_for_split_reviews(
+    agent, make_settings, project, merge_request, source
+):
+    agent.return_value.run.return_value = SimpleNamespace(
+        status=RunStatus.completed,
+        content=ReviewResponse(verdict="clean", summary="Part 2 clean.", findings=[]),
+    )
+    part_context = ReviewPartContext(
+        index=2,
+        total=3,
+        changed_files=[
+            FileSummary("a.py", "a.py", 10, 2, True),
+            FileSummary("b.py", "b.py", 5, 0, True),
+        ],
+        prior_findings=[FindingDigest("a.py", "new", 4, "high", "Null deref")],
+    )
+
+    result = AgnoReviewEngine(make_settings(), "fake-key").review(
+        project,
+        merge_request,
+        source,
+        Patch([FileDiff("b.py", "b.py", "@@ -1 +1 @@\n+x")]),
+        [],
+        part_context=part_context,
+    )
+
+    assert result == ReviewResult("clean", "Part 2 clean.", [])
+    instructions = " ".join(agent.call_args.kwargs["instructions"])
+    assert "part 2 of 3" in instructions
+    assert "read_patch" in instructions
+    prompt = agent.return_value.run.call_args.args[0]
+    payload = json.loads(prompt.split("\n\n", 1)[1])
+    assert payload["review_part"] == {"index": 2, "total": 3}
+    assert payload["all_changed_files"][0]["new_path"] == "a.py"
+    assert payload["prior_part_findings"] == [
+        {
+            "path": "a.py",
+            "side": "new",
+            "line": 4,
+            "severity": "high",
+            "title": "Null deref",
+        }
+    ]
+
+
+def test_engine_estimates_review_duration_from_model_and_diff_metrics(
+    agent, make_settings
+):
+    settings = make_settings(
+        model={
+            "provider": "deepseek",
+            "id": "deepseek-v4-pro",
+            "reasoning_effort": "low",
+            "context_tokens": 1_000_000,
+        }
+    )
+    agent.return_value.run.return_value = SimpleNamespace(
+        status=RunStatus.completed,
+        content=DurationEstimateResponse(estimated_duration="~2-4 minutes"),
+    )
+
+    estimate = AgnoReviewEngine(settings, "fake-key").estimate_duration(
+        files_changed=12,
+        lines_added=340,
+        lines_removed=45,
+        patch_bytes=28_000,
+        parts=2,
+    )
+
+    assert estimate == "~2-4 minutes"
+    prompt = json.loads(agent.return_value.run.call_args.args[0])
+    assert prompt["provider"] == "deepseek"
+    assert prompt["model"] == "deepseek-v4-pro"
+    assert prompt["reasoning_effort"] == "low"
+    assert prompt["context_tokens"] == 1_000_000
+    assert prompt["files_changed"] == 12
+    assert prompt["lines_added"] == 340
+    assert prompt["lines_removed"] == 45
+    assert prompt["review_parts"] == 2
+
+
+def test_engine_duration_estimator_returns_none_on_error(agent, make_settings):
+    agent.return_value.run.side_effect = ModelProviderError(
+        "Overloaded", status_code=503
+    )
+
+    estimate = AgnoReviewEngine(make_settings(), "fake-key").estimate_duration(
+        files_changed=1,
+        lines_added=5,
+        lines_removed=2,
+        patch_bytes=400,
+        parts=1,
+    )
+
+    assert estimate is None
