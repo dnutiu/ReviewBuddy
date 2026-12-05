@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from reviewbuddy.application.ports import MergeRequestUnavailable, RemoteRequestError
-from reviewbuddy.application.publication import Note
+from reviewbuddy.application.publication import Note, OpenReviewNote
 from reviewbuddy.domain.reviews import DiffPosition
 
 
@@ -143,17 +143,54 @@ def test_open_review_notes_returns_only_unresolved_service_account_notes(
             200,
             json=[
                 {
+                    "id": "disc-1",
                     "notes": [
-                        {"author": {"id": 10}, "resolved": False, "body": open_body},
-                        {"author": {"id": 10}, "resolved": True, "body": resolved_body},
-                        {"author": {"id": 20}, "resolved": False, "body": other_body},
-                        {"author": {"id": 10}, "resolved": False, "body": "Plain note"},
-                    ]
+                        {
+                            "author": {"id": 10},
+                            "resolvable": True,
+                            "resolved": False,
+                            "body": open_body,
+                        },
+                        {
+                            "author": {"id": 10},
+                            "resolvable": True,
+                            "resolved": True,
+                            "body": resolved_body,
+                        },
+                        {
+                            "author": {"id": 20},
+                            "resolvable": True,
+                            "resolved": False,
+                            "body": other_body,
+                        },
+                        {
+                            "author": {"id": 10},
+                            "resolvable": False,
+                            "resolved": False,
+                            "body": "Plain note",
+                        },
+                    ],
                 }
             ],
         )
 
-    assert gitlab_gateway(respond).open_review_notes(42, 3) == [open_body]
+    assert gitlab_gateway(respond).open_review_notes(42, 3) == [
+        OpenReviewNote(body=open_body, discussion_id="disc-1", resolvable=True)
+    ]
+
+
+@pytest.mark.parametrize(("status", "expected"), [(200, True), (404, False)])
+def test_resolve_discussion_marks_thread_resolved(gitlab_gateway, status, expected):
+    def respond(request):
+        assert request.method == "PUT"
+        assert (
+            request.url.path
+            == "/api/v4/projects/42/merge_requests/3/discussions/disc-1"
+        )
+        assert json.loads(request.content) == {"resolved": True}
+        return httpx.Response(status)
+
+    assert gitlab_gateway(respond).resolve_discussion(42, 3, "disc-1") is expected
 
 
 @pytest.mark.parametrize(

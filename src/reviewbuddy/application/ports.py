@@ -6,7 +6,7 @@ from typing import Protocol
 
 from ..domain.merge_requests import DiffRefs, MergeRequest, Project
 from ..domain.reviews import Patch, ReviewPartContext, ReviewResult
-from .publication import Note
+from .publication import Note, OpenReviewNote
 
 
 class RemoteRequestError(RuntimeError):
@@ -46,8 +46,12 @@ class MergeRequestGateway(Protocol):
         """Find the markers for review notes already published."""
         ...
 
-    def open_review_notes(self, project_id: int, iid: int) -> list[str]:
-        """Return bodies of unresolved ReviewBuddy notes on the merge request."""
+    def open_review_notes(self, project_id: int, iid: int) -> list[OpenReviewNote]:
+        """Return unresolved ReviewBuddy notes on the merge request."""
+        ...
+
+    def resolve_discussion(self, project_id: int, iid: int, discussion_id: str) -> bool:
+        """Resolve an open merge request discussion thread."""
         ...
 
     def publish(self, project_id: int, iid: int, note: Note, marker: str) -> None:

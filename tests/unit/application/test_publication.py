@@ -189,12 +189,21 @@ def test_summary_includes_formatted_review_duration(refs, seconds, expected):
     assert f"**Duration** {expected}" in plan.summary.splitlines()
 
 
-def test_finding_fingerprint_normalizes_path_and_title_and_ignores_non_findings(refs):
-    body = (
+def test_finding_fingerprint_distinguishes_lines_and_ignores_non_findings(refs):
+    line_42 = (
         "**🔴 [HIGH]** Missing  Null Check\n\n"
         "**Location** src/app.py · new line 42\n\n"
         "**Impact** Crash."
     )
-    assert finding_fingerprint(body) == ("src/app.py", "missing null check")
+    line_99 = (
+        "**🔴 [HIGH]** Missing Null Check\n\n"
+        "**Location** src/app.py · new line 99\n\n"
+        "**Impact** Crash."
+    )
+    assert finding_fingerprint(line_42) == (
+        "src/app.py · new line 42",
+        "missing null check",
+    )
+    assert finding_fingerprint(line_42) != finding_fingerprint(line_99)
     assert finding_fingerprint(started_note(refs).body) is None
     assert finding_fingerprint(failure_note(refs.head_sha, "Error").body) is None

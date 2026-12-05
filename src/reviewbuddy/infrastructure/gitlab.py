@@ -10,7 +10,7 @@ import httpx
 from pydantic import BaseModel, PositiveInt, StringConstraints, field_validator
 
 from ..application.ports import MergeRequestUnavailable, RemoteRequestError
-from ..application.publication import Note
+from ..application.publication import Note, OpenReviewNote
 from ..domain.merge_requests import COMMIT_SHA_PATTERN, DiffRefs, MergeRequest, Project
 from .diff_position import encode_position
 
@@ -249,20 +249,39 @@ class GitLabGateway:
             for match in MARKER.finditer(note["body"])
         }
 
-    def open_review_notes(self, project_id: int, iid: int) -> list[str]:
-        """Return bodies of unresolved ReviewBuddy notes on the merge request."""
+    def open_review_notes(self, project_id: int, iid: int) -> list[OpenReviewNote]:
+        """Return unresolved ReviewBuddy notes on the merge request."""
         if self.user_id is None:
             self.user_id = int(self._get("user")["id"])
-        notes: list[str] = []
+        notes: list[OpenReviewNote] = []
         for discussion in self._pages(f"{self._mr_path(project_id, iid)}/discussions"):
+            raw_id = discussion.get("id")
+            discussion_id = str(raw_id) if raw_id is not None else None
             for note in discussion["notes"]:
                 if note["author"]["id"] != self.user_id:
                     continue
                 if note.get("resolved"):
                     continue
                 if MARKER.search(note["body"]):
-                    notes.append(note["body"])
+                    notes.append(
+                        OpenReviewNote(
+                            body=note["body"],
+                            discussion_id=discussion_id,
+                            resolvable=bool(note.get("resolvable", False)),
+                        )
+                    )
         return notes
+
+    def resolve_discussion(self, project_id: int, iid: int, discussion_id: str) -> bool:
+        """Resolve an open merge request discussion thread."""
+        response = self.client.put(
+            f"{self._mr_path(project_id, iid)}/discussions/{quote(discussion_id, safe='')}",
+            json={"resolved": True},
+        )
+        if response.status_code in {400, 403, 404, 405, 409, 422}:
+            return False
+        self._check_status(response)
+        return True
 
     def publish(self, project_id: int, iid: int, note: Note, marker: str) -> None:
         """Post a marked comment and try to attach it to the changed line.

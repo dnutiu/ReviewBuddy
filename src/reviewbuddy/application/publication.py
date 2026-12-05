@@ -30,7 +30,7 @@ _FINDING_LOCATION = re.compile(r"^\*\*Location\*\*\s+(.+)$")
 
 
 def finding_fingerprint(body: str) -> tuple[str, str] | None:
-    """Extract a normalized (path, title) key from a ReviewBuddy finding note."""
+    """Extract a normalized (location, title) key from a ReviewBuddy finding note."""
     lines = body.splitlines()
     if not lines:
         return None
@@ -41,9 +41,9 @@ def finding_fingerprint(body: str) -> tuple[str, str] | None:
     for line in lines[1:6]:
         location = _FINDING_LOCATION.match(line.strip())
         if location:
-            path = location.group(1).split(" · ", 1)[0].strip().casefold()
-            if path and title:
-                return (path, title)
+            normalized_location = " ".join(location.group(1).split()).casefold()
+            if normalized_location and title:
+                return (normalized_location, title)
     return None
 
 
@@ -54,6 +54,15 @@ class Note:
     body: str
     position: DiffPosition | None = None
     inline_suggestion: str | None = None
+
+
+@dataclass(frozen=True)
+class OpenReviewNote:
+    """Represent an unresolved ReviewBuddy note on a merge request."""
+
+    body: str
+    discussion_id: str | None = None
+    resolvable: bool = False
 
 
 @dataclass(frozen=True)
