@@ -19,7 +19,10 @@ def test_publication_allows_approval_only_for_configured_clean_reviews(
 ):
     decision = ReviewDecision(verdict, [], "", [])
 
-    assert plan_publication(decision, refs, auto_approve).approve is expected
+    plan = plan_publication(decision, refs, auto_approve)
+
+    assert plan.approve is expected
+    assert "**Severity**" not in plan.summary
 
 
 def test_summary_escapes_markup_and_reports_the_number_of_omitted_limitations(refs):
@@ -35,6 +38,30 @@ def test_summary_escapes_markup_and_reports_the_number_of_omitted_limitations(re
     assert "Check &lt;tag&gt; and \\`literal\\`." in plan.summary
     assert "- Limit 9\n- 2 additional limitations" in plan.summary
     assert "Limit 10" not in plan.summary
+
+
+@pytest.mark.parametrize("verdict", ["findings", "incomplete"])
+def test_summary_counts_findings_in_descending_severity_order(refs, verdict):
+    findings = [
+        VerifiedFinding(
+            Finding(
+                severity,
+                f"file-{index}.py",
+                "file",
+                0,
+                "Missing default",
+                "Value may be absent.",
+                "Set the default.",
+            ),
+            None,
+        )
+        for index, severity in enumerate(("low", "high", "critical", "high"))
+    ]
+    decision = ReviewDecision(verdict, findings, "", [])
+
+    plan = plan_publication(decision, refs, auto_approve=True)
+
+    assert "**Severity** 1 critical, 2 high, 1 low" in plan.summary.splitlines()
 
 
 def test_file_level_finding_has_no_inline_position_or_approval(refs):
@@ -53,6 +80,7 @@ def test_file_level_finding_has_no_inline_position_or_approval(refs):
 
     assert not plan.approve
     assert "1 actionable finding" in plan.summary
+    assert "**Severity** 1 medium" in plan.summary.splitlines()
     (note,) = plan.findings
     assert note.position is None
     assert "**Location** change.md" in note.body.splitlines()

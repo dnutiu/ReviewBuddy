@@ -2,10 +2,13 @@
 
 import html
 import re
+from collections import Counter
 from dataclasses import dataclass
 
 from ..domain.merge_requests import DiffRefs
-from ..domain.reviews import DiffPosition, ReviewDecision, Verdict
+from ..domain.reviews import DiffPosition, ReviewDecision, Severity, Verdict
+
+SEVERITY_ORDER: tuple[Severity, ...] = ("critical", "high", "medium", "low")
 
 
 @dataclass(frozen=True)
@@ -46,8 +49,10 @@ def plan_publication(
 ) -> PublicationPlan:
     """Format the findings and summary, and flag clean reviews for approval."""
     notes: list[Note] = []
+    severity_counts: Counter[Severity] = Counter()
     for verified in decision.findings:
         finding = verified.finding
+        severity_counts[finding.severity] += 1
         location = _safe_text(finding.path, 500)
         if finding.line > 0:
             location += f" · {finding.side} line {finding.line}"
@@ -66,6 +71,13 @@ def plan_publication(
     else:
         heading = f"{len(notes)} actionable finding{'s' if len(notes) != 1 else ''}"
     summary = f"**ReviewBuddy · {heading}**\n\nReviewed commit `{refs.head_sha[:12]}`."
+    if severity_counts:
+        breakdown = ", ".join(
+            f"{severity_counts[severity]} {severity}"
+            for severity in SEVERITY_ORDER
+            if severity_counts[severity]
+        )
+        summary += f"\n\n**Severity** {breakdown}"
     if decision.summary.strip():
         summary += f"\n\n{_safe_text(decision.summary, 700)}"
     if decision.limitations:
