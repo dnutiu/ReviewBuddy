@@ -4,6 +4,8 @@ import asyncio
 import json
 import logging
 import re
+import time
+from collections.abc import Callable
 from dataclasses import asdict
 from os import getenv
 from pathlib import Path
@@ -170,6 +172,52 @@ def _check_context_limit(config: ModelConfig, system_text: str, request: str) ->
             context_tokens,
         )
         raise ReviewFailure(DIFF_TOO_LARGE_MESSAGE, retryable=False)
+
+
+def _run_model_call(
+    config: ModelConfig, label: str, call: Callable[[], RunOutput]
+) -> RunOutput:
+    """Run an Agno model call, logging elapsed duration and provider errors."""
+    started_at = time.monotonic()
+    logger.info("Running %s/%s for %s", config.provider, config.id, label)
+    try:
+        run = call()
+    except ModelAuthenticationError as error:
+        logger.error(
+            "Model authentication error for %s/%s (%s) after %.1fs: %s",
+            config.provider,
+            config.id,
+            label,
+            time.monotonic() - started_at,
+            error,
+        )
+        raise ReviewFailure(
+            "The model provider rejected the review credentials.",
+            retryable=False,
+        ) from None
+    except ModelProviderError as error:
+        logger.error(
+            "Model provider error for %s/%s (%s, status=%s) after %.1fs: %s",
+            config.provider,
+            config.id,
+            label,
+            error.status_code,
+            time.monotonic() - started_at,
+            error,
+        )
+        if _is_context_length_error(error):
+            raise ReviewFailure(DIFF_TOO_LARGE_MESSAGE, retryable=False) from None
+        raise ReviewFailure(
+            f"The model provider failed with status {error.status_code}."
+        ) from None
+    logger.info(
+        "Completed %s/%s for %s in %.1fs",
+        config.provider,
+        config.id,
+        label,
+        time.monotonic() - started_at,
+    )
+    return run
 
 
 def _structured_result[Result: BaseModel](
@@ -448,32 +496,11 @@ class AgnoReviewEngine:
             resolve_in_context=False,
             telemetry=False,
         )
-        try:
-            run = agent.run(request)
-        except ModelAuthenticationError as error:
-            logger.error(
-                "Model authentication error for %s/%s: %s",
-                self.settings.model.provider,
-                self.settings.model.id,
-                error,
-            )
-            raise ReviewFailure(
-                "The model provider rejected the review credentials.",
-                retryable=False,
-            ) from None
-        except ModelProviderError as error:
-            logger.error(
-                "Model provider error for %s/%s (status=%s): %s",
-                self.settings.model.provider,
-                self.settings.model.id,
-                error.status_code,
-                error,
-            )
-            if _is_context_length_error(error):
-                raise ReviewFailure(DIFF_TOO_LARGE_MESSAGE, retryable=False) from None
-            raise ReviewFailure(
-                f"The model provider failed with status {error.status_code}."
-            ) from None
+        run = _run_model_call(
+            self.settings.model,
+            f"compatibility ({len(members)} MRs)",
+            lambda: agent.run(request),
+        )
         result = _structured_result(
             self.settings.model,
             run,
@@ -572,35 +599,16 @@ class AgnoReviewEngine:
             "\n".join([self.settings.system_prompt, *self.settings.instructions]),
             request,
         )
-        try:
-            if self.settings.mcp_servers:
-                run = asyncio.run(self._run_with_mcp(source, request))
-            else:
-                run = self._build_agent(source).run(request)
-        except ModelAuthenticationError as error:
-            logger.error(
-                "Model authentication error for %s/%s: %s",
-                self.settings.model.provider,
-                self.settings.model.id,
-                error,
-            )
-            raise ReviewFailure(
-                "The model provider rejected the review credentials.",
-                retryable=False,
-            ) from None
-        except ModelProviderError as error:
-            logger.error(
-                "Model provider error for %s/%s (status=%s): %s",
-                self.settings.model.provider,
-                self.settings.model.id,
-                error.status_code,
-                error,
-            )
-            if _is_context_length_error(error):
-                raise ReviewFailure(DIFF_TOO_LARGE_MESSAGE, retryable=False) from None
-            raise ReviewFailure(
-                f"The model provider failed with status {error.status_code}."
-            ) from None
+        label = f"{project.path_with_namespace}!{mr.iid} ({len(patch.files)} files)"
+        run = _run_model_call(
+            self.settings.model,
+            label,
+            (
+                (lambda: asyncio.run(self._run_with_mcp(source, request)))
+                if self.settings.mcp_servers
+                else (lambda: self._build_agent(source).run(request))
+            ),
+        )
         result = _structured_result(
             self.settings.model,
             run,

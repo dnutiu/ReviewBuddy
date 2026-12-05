@@ -24,6 +24,7 @@ from .infrastructure.repository_cleanup import prune_cached_repositories
 from .infrastructure.review_task import ReviewTask
 from .infrastructure.sqlite import SqliteProjectMemoryRepository, SqliteReviewRepository
 from .interfaces.web import create_web_app
+from .logging_config import configure_logging
 
 
 def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlette:
@@ -78,6 +79,7 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
                 ProcessPoolExecutor,
                 max_workers=capacity,
                 mp_context=multiprocessing.get_context("spawn"),
+                initializer=configure_logging,
             )
             stop = threading.Event()
             worker = threading.Thread(

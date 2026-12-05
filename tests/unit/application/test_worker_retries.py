@@ -44,12 +44,27 @@ def test_non_retryable_failure_immediately_queues_a_failure_comment(jobs, refs, 
     reason = "Diff too large for the configured model context."
 
     with caplog.at_level(logging.ERROR):
-        _complete(jobs, job, JobFailure(reason, retryable=False))
+        _complete(jobs, job, JobFailure(reason, retryable=False), elapsed_seconds=4.2)
 
     jobs.queue_failure_comment.assert_called_once_with(job, reason)
     jobs.fail.assert_not_called()
     assert any(
-        record.levelno == logging.ERROR and reason in record.message
+        record.levelno == logging.ERROR
+        and reason in record.message
+        and "in 4.2s" in record.message
+        for record in caplog.records
+    )
+
+
+def test_completed_review_logs_elapsed_duration(jobs, refs, caplog):
+    job = Job("delivery", 42, 3, refs.head_sha, 1)
+
+    with caplog.at_level(logging.INFO):
+        _complete(jobs, job, None, elapsed_seconds=12.5)
+
+    jobs.finish.assert_called_once_with(job)
+    assert any(
+        record.levelno == logging.INFO and "in 12.5s" in record.message
         for record in caplog.records
     )
 
