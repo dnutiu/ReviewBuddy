@@ -19,7 +19,14 @@ from pydantic import BaseModel
 from ..application.ports import ReviewFailure, SourceRevision
 from ..config import ModelConfig, Settings
 from ..domain.merge_requests import MergeRequest, Project
-from ..domain.reviews import Finding, Patch, ReviewResult, Severity, Verdict
+from ..domain.reviews import (
+    CodeSuggestion,
+    Finding,
+    Patch,
+    ReviewResult,
+    Severity,
+    Verdict,
+)
 
 
 class FindingResponse(BaseModel):
@@ -32,6 +39,7 @@ class FindingResponse(BaseModel):
     title: str
     explanation: str
     remediation: str
+    suggestion: CodeSuggestion | None = None
 
 
 class ReviewResponse(BaseModel):
@@ -113,7 +121,16 @@ class AgnoReviewEngine:
             model=model,
             # Agno starts its system message with description and appends instructions and skills.
             description=settings.system_prompt,
-            instructions=settings.instructions,
+            instructions=[
+                *settings.instructions,
+                "For a finding on an added line, include a suggestion when a small, "
+                "self-contained fix can replace one or more consecutive added lines "
+                "in the same file. Use inclusive new-side line numbers for start_line "
+                "and end_line, including the finding's line. Return the complete "
+                "replacement code with its indentation, without Markdown fences or "
+                "diff prefixes. Use null if no concrete replacement fits. Always "
+                "explain the fix in remediation.",
+            ],
             skills=Skills(
                 loaders=[
                     LocalSkills(str(Path(__file__).resolve().parents[1] / "skills"))
@@ -167,5 +184,11 @@ class AgnoReviewEngine:
         return ReviewResult(
             run.content.verdict,
             run.content.summary,
-            [Finding(**finding.model_dump()) for finding in run.content.findings],
+            [
+                Finding(
+                    **finding.model_dump(exclude={"suggestion"}),
+                    suggestion=finding.suggestion,
+                )
+                for finding in run.content.findings
+            ],
         )

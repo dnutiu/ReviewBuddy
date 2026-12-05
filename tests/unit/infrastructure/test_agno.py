@@ -14,7 +14,13 @@ from agno.run.base import RunStatus
 
 from reviewbuddy.application.ports import ReviewFailure, SourceRevision
 from reviewbuddy.config import ModelConfig
-from reviewbuddy.domain.reviews import FileDiff, Finding, Patch, ReviewResult
+from reviewbuddy.domain.reviews import (
+    CodeSuggestion,
+    FileDiff,
+    Finding,
+    Patch,
+    ReviewResult,
+)
 from reviewbuddy.infrastructure.agno import (
     AgnoReviewEngine,
     FindingResponse,
@@ -79,6 +85,7 @@ def test_engine_sends_bounded_review_context_and_converts_structured_findings(
         "Missing default",
         "Value may be absent.",
         "Set the default.",
+        suggestion=CodeSuggestion(1, 1, "value = 'default'"),
     )
     agent.return_value.run.return_value = SimpleNamespace(
         status=RunStatus.completed,
@@ -101,6 +108,7 @@ def test_engine_sends_bounded_review_context_and_converts_structured_findings(
     assert options["tools"] == [source.read_file, source.list_files]
     assert options["tool_call_limit"] == 5
     assert options["output_schema"] is ReviewResponse
+    assert "consecutive added lines" in options["instructions"][-1]
     assert options["structured_outputs"] is True
     assert options["use_json_mode"] is False
     prompt = agent.return_value.run.call_args.args[0]

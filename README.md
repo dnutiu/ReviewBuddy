@@ -9,6 +9,9 @@ It checks the exact diff, reads related source files, and posts
 actionable findings as inline GitLab threads. Each review includes a summary,
 and clean reviews can optionally be approved.
 
+When a fix fits on adjacent added lines, ReviewBuddy can include a code
+replacement that developers can apply from the thread with **Apply suggestion**.
+
 [Test ReviewBuddy with Docker Compose](docs/user-guide.md) using the default
 `configuration.yaml` and your credentials in `.env`.
 

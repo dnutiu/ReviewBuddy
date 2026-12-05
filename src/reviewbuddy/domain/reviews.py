@@ -33,6 +33,15 @@ class Patch:
 
 
 @dataclass(frozen=True)
+class CodeSuggestion:
+    """Replace an inclusive range of lines on the new side of a diff."""
+
+    start_line: int
+    end_line: int
+    replacement: str
+
+
+@dataclass(frozen=True)
 class Finding:
     """Describe a problem, its location, its impact, and a suggested fix."""
 
@@ -43,6 +52,7 @@ class Finding:
     title: str
     explanation: str
     remediation: str
+    suggestion: CodeSuggestion | None = None
 
 
 @dataclass(frozen=True)
@@ -67,10 +77,11 @@ class DiffPosition:
 
 @dataclass(frozen=True)
 class VerifiedFinding:
-    """Pair a checked finding with its optional inline location."""
+    """Pair a finding with its verified inline location and suggestion."""
 
     finding: Finding
     position: DiffPosition | None
+    suggestion: CodeSuggestion | None = None
 
 
 @dataclass(frozen=True)
@@ -83,23 +94,46 @@ class ReviewDecision:
     limitations: list[str]
 
 
-def _finding_position(
+def _new_line_suggestion(finding: Finding, file: FileDiff) -> CodeSuggestion | None:
+    """Check that the suggestion replaces only adjacent added lines."""
+    suggestion = finding.suggestion
+    if suggestion is None or not (
+        1 <= suggestion.start_line <= finding.line <= suggestion.end_line
+    ):
+        return None
+    if all(
+        line in file.additions
+        for line in range(suggestion.start_line, suggestion.end_line + 1)
+    ):
+        return suggestion
+    return None
+
+
+def _inline_finding(
     finding: Finding, patch: Patch, refs: DiffRefs
-) -> DiffPosition | None:
-    """Find the added or removed line named by a finding."""
+) -> VerifiedFinding | None:
+    """Check the finding's line and any suggested replacement against the diff."""
     for file in patch.files:
         if (
             finding.side == "new"
             and finding.path == file.new_path
             and finding.line in file.additions
         ):
-            return DiffPosition(refs, file.old_path, file.new_path, "new", finding.line)
+            position = DiffPosition(
+                refs, file.old_path, file.new_path, "new", finding.line
+            )
+            return VerifiedFinding(
+                finding, position, _new_line_suggestion(finding, file)
+            )
         if (
             finding.side == "old"
             and finding.path == file.old_path
             and finding.line in file.removals
         ):
-            return DiffPosition(refs, file.old_path, file.new_path, "old", finding.line)
+            position = DiffPosition(
+                refs, file.old_path, file.new_path, "old", finding.line
+            )
+            return VerifiedFinding(finding, position)
     return None
 
 
@@ -118,16 +152,18 @@ def evaluate_review(
         path for file in patch.files for path in (file.old_path, file.new_path)
     }
     for finding in result.findings[:20]:
-        position = _finding_position(finding, patch, refs)
-        if position is None and not (
-            finding.side == "file"
-            and finding.line == 0
-            and finding.path in changed_paths
-        ):
-            limitations.append(
-                "A reported finding could not be verified against a changed line."
-            )
-            continue
+        verified = _inline_finding(finding, patch, refs)
+        if verified is None:
+            if not (
+                finding.side == "file"
+                and finding.line == 0
+                and finding.path in changed_paths
+            ):
+                limitations.append(
+                    "A reported finding could not be verified against a changed line."
+                )
+                continue
+            verified = VerifiedFinding(finding, None)
         key = (
             finding.path,
             finding.side,
@@ -137,7 +173,7 @@ def evaluate_review(
         if key in seen:
             continue
         seen.add(key)
-        findings.append(VerifiedFinding(finding, position))
+        findings.append(verified)
     if len(result.findings) > 20:
         limitations.append("Publication is limited to 20 findings.")
     if result.verdict == "incomplete":

@@ -226,11 +226,16 @@ class GitLabGateway:
         request itself.
         """
         path = self._mr_path(project_id, iid)
-        body = f"{note.body}\n\n<!-- reviewbuddy:{marker} -->"
+        marker_suffix = f"\n\n<!-- reviewbuddy:{marker} -->"
+        body = note.body + marker_suffix
         if note.position:
+            inline_body = body
+            # Keep review markers in replacement code from being counted on retry.
+            if note.inline_suggestion and not MARKER.search(note.inline_suggestion):
+                inline_body = f"{note.body}\n\n{note.inline_suggestion}{marker_suffix}"
             response = self.client.post(
                 f"{path}/discussions",
-                json={"body": body, "position": encode_position(note.position)},
+                json={"body": inline_body, "position": encode_position(note.position)},
             )
             if response.status_code not in {400, 422}:
                 self._check_status(response)

@@ -126,7 +126,9 @@ def test_published_markers_only_count_notes_from_the_service_account(gitlab_gate
     assert sum(request.url.path.endswith("/user") for request in requests) == 1
 
 
-@pytest.mark.parametrize(("status", "side"), [(201, "old"), (400, "new"), (422, "old")])
+@pytest.mark.parametrize(
+    ("status", "side"), [(201, "old"), (201, "new"), (400, "new"), (422, "old")]
+)
 def test_inline_publication_falls_back_when_gitlab_rejects_the_position(
     gitlab_gateway, refs, status, side
 ):
@@ -140,17 +142,20 @@ def test_inline_publication_falls_back_when_gitlab_rejects_the_position(
 
     gateway = gitlab_gateway(respond)
     marker = f"{'a' * 64}:1"
-    gateway.publish(
-        42,
-        3,
-        Note("Finding", DiffPosition(refs, "old.conf", "new.conf", side, 5)),
-        marker,
-    )
+    suggestion = "````suggestion:-0+0\ncode\n````" if side == "new" else None
+    position = DiffPosition(refs, "old.conf", "new.conf", side, 5)
+    gateway.publish(42, 3, Note("Finding", position, suggestion), marker)
 
     inline = json.loads(requests[0].content)
     assert requests[0].method == "POST"
     assert requests[0].url.path == "/api/v4/projects/42/merge_requests/3/discussions"
-    assert inline["body"] == f"Finding\n\n<!-- reviewbuddy:{marker} -->"
+    expected_body = f"Finding\n\n<!-- reviewbuddy:{marker} -->"
+    if suggestion:
+        assert inline["body"] == (
+            f"Finding\n\n{suggestion}\n\n<!-- reviewbuddy:{marker} -->"
+        )
+    else:
+        assert inline["body"] == expected_body
     assert inline["position"] == {
         "position_type": "text",
         **asdict(refs),
@@ -164,7 +169,7 @@ def test_inline_publication_falls_back_when_gitlab_rejects_the_position(
         assert len(requests) == 2
         assert requests[1].url.path == "/api/v4/projects/42/merge_requests/3/notes"
         assert json.loads(requests[1].content) == {
-            "body": inline["body"]
+            "body": expected_body
             + "\n\nGitLab could not attach this finding to the diff.",
         }
 

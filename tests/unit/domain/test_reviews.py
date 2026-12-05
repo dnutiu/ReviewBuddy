@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 
 from reviewbuddy.domain.reviews import (
+    CodeSuggestion,
     DiffPosition,
     FileDiff,
     Finding,
@@ -44,7 +45,8 @@ def finding():
 def test_valid_findings_keep_the_appropriate_position(
     diff, refs, finding, path, side, line
 ):
-    proposed = replace(finding, path=path, side=side, line=line)
+    suggestion = CodeSuggestion(line, line, "default = 1")
+    proposed = replace(finding, path=path, side=side, line=line, suggestion=suggestion)
 
     decision = evaluate_review(
         ReviewResult("findings", "One finding", [proposed]), diff, refs
@@ -60,6 +62,27 @@ def test_valid_findings_keep_the_appropriate_position(
         else DiffPosition(refs, "old.conf", "new.conf", side, line)
     )
     assert decision.findings[0].position == expected
+    assert decision.findings[0].suggestion == (suggestion if side == "new" else None)
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "valid"),
+    [(6, 8, True), (8, 8, False), (7, 10, False), (7, 6, False)],
+)
+def test_suggestion_includes_its_anchor_and_only_adjacent_added_lines(
+    diff, refs, finding, start, end, valid
+):
+    diff.files[0].additions.update({6, 8, 10})
+    suggestion = CodeSuggestion(start, end, "default = 1")
+    finding = replace(finding, suggestion=suggestion)
+
+    decision = evaluate_review(ReviewResult("findings", "", [finding]), diff, refs)
+
+    assert decision.verdict == "findings"
+    assert decision.limitations == []
+    (verified,) = decision.findings
+    assert verified.finding == finding
+    assert verified.suggestion == (suggestion if valid else None)
 
 
 @pytest.mark.parametrize(

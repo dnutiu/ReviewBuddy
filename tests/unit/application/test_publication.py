@@ -3,7 +3,13 @@
 import pytest
 
 from reviewbuddy.application.publication import failure_note, plan_publication
-from reviewbuddy.domain.reviews import Finding, ReviewDecision, VerifiedFinding
+from reviewbuddy.domain.reviews import (
+    CodeSuggestion,
+    DiffPosition,
+    Finding,
+    ReviewDecision,
+    VerifiedFinding,
+)
 
 
 @pytest.mark.parametrize(
@@ -98,6 +104,47 @@ def test_file_level_finding_has_no_inline_position_or_approval(refs):
     (note,) = plan.findings
     assert note.position is None
     assert "**Location** change.md" in note.body.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("start", "replacement", "expected"),
+    [
+        (
+            105,
+            "    check()\n    return value",
+            "````suggestion:-0+0\n    check()\n    return value\n````",
+        ),
+        (
+            104,
+            "```python\nreturn value\n```\n",
+            "````suggestion:-1+0\n```python\nreturn value\n```\n````",
+        ),
+        (4, "return value", None),
+        (105, "\n  \t", None),
+        (105, "    code\n````", None),
+    ],
+)
+def test_publication_formats_usable_suggestions(refs, start, replacement, expected):
+    suggestion = CodeSuggestion(start, 105, replacement)
+    finding = Finding(
+        "medium",
+        "new.py",
+        "new",
+        105,
+        "Missing check",
+        "Invalid input.",
+        "Add a check.",
+        suggestion,
+    )
+    position = DiffPosition(refs, "old.py", "new.py", "new", 105)
+    decision = ReviewDecision(
+        "findings", [VerifiedFinding(finding, position, suggestion)], "", []
+    )
+
+    (note,) = plan_publication(decision, refs, auto_approve=False).findings
+
+    assert note.inline_suggestion == expected
+    assert "**Suggested fix** Add a check." in note.body
 
 
 def test_failure_note_collapses_whitespace_escapes_markup_and_limits_the_reason(refs):

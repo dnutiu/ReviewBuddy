@@ -22,6 +22,7 @@ from reviewbuddy.application.review import (
 )
 from reviewbuddy.domain.merge_requests import Project
 from reviewbuddy.domain.reviews import (
+    CodeSuggestion,
     DiffPosition,
     FileDiff,
     Finding,
@@ -238,6 +239,48 @@ def note_transport(gitlab_gateway, gateway, job):
 
     with ExitStack() as clients:
         yield connect, accepted
+
+
+def test_inline_suggestion_is_published_from_the_saved_plan_after_retry(
+    reviewer, gateway, refs, job, note_transport
+):
+    finding = Finding(
+        severity="medium",
+        path="new.conf",
+        side="new",
+        line=7,
+        title="Missing default",
+        explanation="Existing clients expect a default.",
+        remediation="Keep the default in the new config.",
+        suggestion=CodeSuggestion(7, 7, "default_value = true"),
+    )
+    reviewer.engine.review.return_value = ReviewResult("findings", "", [finding])
+    connect, accepted = note_transport
+    inline_bodies = []
+
+    def post_note(request, body):
+        if request.url.path.endswith("/discussions"):
+            position = json.loads(request.content)["position"]
+            assert position["head_sha"] == refs.head_sha
+            assert position["new_path"] == "new.conf"
+            assert position["new_line"] == 7
+            inline_bodies.append(body)
+            if len(inline_bodies) == 1:
+                raise httpx.ReadTimeout("GitLab timed out", request=request)
+        accepted.append(body)
+
+    connect(post_note)
+    with pytest.raises(httpx.ReadTimeout):
+        reviewer.run(job)
+    reviewer.run(replace(job, attempts=2))
+
+    inline, summary = accepted
+    assert inline_bodies == [inline, inline]
+    assert "````suggestion:-0+0\ndefault_value = true\n````" in inline
+    assert "<!-- reviewbuddy:" in inline
+    assert "1 actionable finding" in summary
+    reviewer.engine.review.assert_called_once()
+    gateway.approve.assert_not_called()
 
 
 @pytest.mark.parametrize(

@@ -6,7 +6,13 @@ from collections import Counter
 from dataclasses import dataclass
 
 from ..domain.merge_requests import DiffRefs
-from ..domain.reviews import DiffPosition, ReviewDecision, Severity, Verdict
+from ..domain.reviews import (
+    DiffPosition,
+    ReviewDecision,
+    Severity,
+    Verdict,
+    VerifiedFinding,
+)
 
 # List the most serious findings first in the summary.
 SEVERITY_EMOJI: dict[Severity, str] = {
@@ -19,10 +25,11 @@ SEVERITY_EMOJI: dict[Severity, str] = {
 
 @dataclass(frozen=True)
 class Note:
-    """Hold a comment and its optional inline location."""
+    """Hold a comment, with an optional inline location and suggestion block."""
 
     body: str
     position: DiffPosition | None = None
+    inline_suggestion: str | None = None
 
 
 @dataclass(frozen=True)
@@ -39,6 +46,30 @@ def _safe_text(value: str, limit: int) -> str:
     """Shorten text, put it on one line, and escape markup characters."""
     text = " ".join(value[:limit].split())
     return re.sub(r"([\\`*_{}\[\]()!#@|])", r"\\\1", html.escape(text, quote=False))
+
+
+def _suggestion_block(verified: VerifiedFinding) -> str | None:
+    """Format the verified replacement as a GitLab suggestion block."""
+    position = verified.position
+    suggestion = verified.suggestion
+    if position is None or suggestion is None:
+        return None
+
+    above = position.line - suggestion.start_line
+    below = suggestion.end_line - position.line
+    # GitLab limits the range to 100 lines on either side of the anchor.
+    if max(above, below) > 100:
+        return None
+
+    replacement = suggestion.replacement.replace("\r\n", "\n")
+    fence = "````"
+    if not replacement.strip() or any(
+        token in replacement for token in (fence, "\r", "\0")
+    ):
+        return None
+    if not replacement.endswith("\n"):
+        replacement += "\n"
+    return f"{fence}suggestion:-{above}+{below}\n{replacement}{fence}"
 
 
 def failure_note(head: str, reason: str) -> Note:
@@ -70,7 +101,7 @@ def plan_publication(
             f"**Impact** {_safe_text(finding.explanation, 1600)}\n\n"
             f"**Suggested fix** {_safe_text(finding.remediation, 1000)}"
         )
-        notes.append(Note(body, verified.position))
+        notes.append(Note(body, verified.position, _suggestion_block(verified)))
 
     commit = f"`{refs.head_sha[:12]}`"
     if decision.verdict == "incomplete":

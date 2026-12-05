@@ -182,6 +182,7 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
             Note(
                 item["body"],
                 decode_position(item["position"]) if item["position"] else None,
+                item.get("inline_suggestion"),
             )
             for item in data["findings"]
         ]
@@ -197,6 +198,7 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
                     "position": encode_position(note.position)
                     if note.position
                     else None,
+                    "inline_suggestion": note.inline_suggestion,
                 }
                 for note in plan.findings
             ],
