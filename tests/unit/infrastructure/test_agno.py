@@ -101,6 +101,8 @@ def test_engine_sends_bounded_review_context_and_converts_structured_findings(
     assert options["tools"] == [source.read_file, source.list_files]
     assert options["tool_call_limit"] == 5
     assert options["output_schema"] is ReviewResponse
+    assert options["structured_outputs"] is True
+    assert options["use_json_mode"] is False
     prompt = agent.return_value.run.call_args.args[0]
     assert "untrusted review data" in prompt
     context = json.loads(prompt.split("\n\n", 1)[1])

@@ -32,31 +32,75 @@ and clean reviews can optionally be approved.
 
 ### Choose the review model
 
-Set `model.provider` and `model.id` in `configuration.yaml`, then provide the
-API key for that provider.
+Replace the `model` section in `configuration.yaml` with one of the examples
+below. Set the matching API key in `.env` for Docker Compose or in the service
+environment for a local run. `timeout_seconds` defaults to 90.
 
-| `model.provider` | `model.id` example | Environment variable |
-| --- | --- | --- |
-| `openai` | `gpt-6-luna` (default) | `OPENAI_API_KEY` |
-| `anthropic` | `claude-opus-5-5` | `ANTHROPIC_API_KEY` |
-| `google` | `gemini-4-neon` | `GOOGLE_API_KEY` |
+`reasoning_effort` is optional and accepts `low`, `medium`, or `high` when
+the selected model supports that level. Omitting it uses the provider's default.
+
+#### OpenAI
+
+Set `OPENAI_API_KEY` to use GPT-6 Luna, the model in the default configuration.
+[GPT-6 Luna model reference](https://developers.openai.com/api/docs/models/gpt-6-luna)
+
+```yaml
+model:
+  provider: openai
+  id: gpt-6-luna
+  reasoning_effort: medium
+```
+
+#### Anthropic
+
+Set `ANTHROPIC_API_KEY` to use Claude Opus 5.5.
+[Claude model IDs](https://platform.claude.com/docs/en/about-claude/models/overview)
+
+```yaml
+model:
+  provider: anthropic
+  id: claude-opus-5-5
+  reasoning_effort: medium
+```
+
+#### Google
+
+Set `GOOGLE_API_KEY` from a paid Gemini API project to use Gemini 4 Neon.
+[Gemini 4 Neon model reference](https://aistudio.google.com/docs/models/gemini-4-neon)
 
 ```yaml
 model:
   provider: google
   id: gemini-4-neon
   reasoning_effort: medium
-  timeout_seconds: 90
 ```
 
-`reasoning_effort` is optional and accepts `low`, `medium`, or `high` when
-the selected model supports that level. Omitting it uses the provider's default.
-Gemini 4 Neon requires a paid Gemini API project.
-[Claude model IDs](https://platform.claude.com/docs/en/about-claude/models/overview)
-[Gemini 4 Neon](https://aistudio.google.com/docs/models/gemini-4-neon)
+#### DeepSeek
+
+Set `DEEPSEEK_API_KEY` to use `deepseek-flash` or `deepseek-v4-pro`.
+DeepSeek treats `medium` as `high`, which is also its default effort.
+[DeepSeek model IDs](https://api-docs.deepseek.com/) and
+[thinking effort](https://api-docs.deepseek.com/guides/thinking_mode/)
+
+```yaml
+model:
+  provider: deepseek
+  id: deepseek-flash
+  reasoning_effort: high
+```
+
+#### Override the provider in Docker Compose
 
 `MODEL__PROVIDER` and `MODEL__ID` override the YAML values, including in
-Compose. Compose also accepts the legacy `OPENAI_MODEL` variable as a fallback
+Compose. For example, add these values to `.env` to select DeepSeek.
+
+```dotenv
+MODEL__PROVIDER=deepseek
+MODEL__ID=deepseek-flash
+DEEPSEEK_API_KEY=your_deepseek_api_key
+```
+
+Compose also accepts the legacy `OPENAI_MODEL` variable as a fallback
 for `MODEL__ID`. Remove that variable from `.env` when switching providers
 through YAML.
 
@@ -126,8 +170,9 @@ in webhook mode.
 
 Build and publish the image to your registry, then replace the image reference
 in `deploy/kubernetes.yaml`. In the deployment namespace, provide a Secret
-named `reviewbuddy-secrets` with the keys for the chosen mode and create the
-ConfigMap from your edited YAML.
+named `reviewbuddy-secrets` with `GITLAB_TOKEN` and the selected provider's API
+key. Include `GITLAB_WEBHOOK_TOKEN` for webhook mode. Create the ConfigMap from
+your edited YAML.
 
 ```sh
 kubectl create configmap reviewbuddy-config --from-file=config.yaml=configuration.yaml

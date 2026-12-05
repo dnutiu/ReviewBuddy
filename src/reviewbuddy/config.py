@@ -21,7 +21,7 @@ from pydantic_settings import (
 )
 
 
-ModelProvider = Literal["openai", "anthropic", "google"]
+ModelProvider = Literal["openai", "anthropic", "google", "deepseek"]
 
 
 class Options(BaseModel):
@@ -137,6 +137,7 @@ class Secrets(BaseSettings):
     openai_api_key: SecretStr | None = None
     anthropic_api_key: SecretStr | None = None
     google_api_key: SecretStr | None = None
+    deepseek_api_key: SecretStr | None = None
 
     @field_validator(
         "gitlab_token",
@@ -144,6 +145,7 @@ class Secrets(BaseSettings):
         "openai_api_key",
         "anthropic_api_key",
         "google_api_key",
+        "deepseek_api_key",
     )
     @classmethod
     def validate_secret(cls, value: SecretStr | None) -> SecretStr | None:

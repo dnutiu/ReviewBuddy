@@ -29,16 +29,22 @@ def test_compose_environment_overrides_the_gitlab_url(compose_config, monkeypatc
     assert settings.model.id == compose_config.model.id
 
 
-def test_compose_can_override_the_model_provider_and_id(compose_config, monkeypatch):
+@pytest.mark.parametrize(
+    ("provider", "model_id"),
+    [("google", "gemini-4-neon"), ("deepseek", "deepseek-flash")],
+)
+def test_compose_can_override_the_model_provider_and_id(
+    compose_config, monkeypatch, provider, model_id
+):
     monkeypatch.setenv("GITLAB__URL", "")
-    monkeypatch.setenv("MODEL__PROVIDER", "google")
-    monkeypatch.setenv("MODEL__ID", "gemini-4-neon")
+    monkeypatch.setenv("MODEL__PROVIDER", provider)
+    monkeypatch.setenv("MODEL__ID", model_id)
 
     settings = Settings()
 
     assert settings.gitlab.url == compose_config.gitlab.url
-    assert settings.model.provider == "google"
-    assert settings.model.id == "gemini-4-neon"
+    assert settings.model.provider == provider
+    assert settings.model.id == model_id
 
 
 def test_repository_retention_can_be_overridden(compose_config, monkeypatch):

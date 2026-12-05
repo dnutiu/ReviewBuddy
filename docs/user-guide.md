@@ -29,9 +29,9 @@ GITLAB_TOKEN=your_gitlab_personal_access_token
 OPENAI_API_KEY=your_openai_api_key
 ```
 
-To use Claude Opus or Gemini 4 Neon, set `model.provider` and `model.id` in
-`configuration.yaml` and supply the matching API key in `.env`.
-[Model and credential options](../README.md#choose-the-review-model)
+The example uses OpenAI. To use Anthropic, Google, or DeepSeek, update the
+`model` section in `configuration.yaml` and set the matching API key in `.env`.
+[Configuration examples for all providers](../README.md#choose-the-review-model)
 
 Compose reads `.env` from the repository root and passes the configured values
 to the running container. Git and the Docker build both ignore `.env`.

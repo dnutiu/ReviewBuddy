@@ -136,6 +136,7 @@ def test_webhook_mode_requires_the_webhook_token(make_settings, tmp_path):
         ("openai", "OPENAI_API_KEY"),
         ("anthropic", "ANTHROPIC_API_KEY"),
         ("google", "GOOGLE_API_KEY"),
+        ("deepseek", "DEEPSEEK_API_KEY"),
     ],
 )
 def test_app_requires_and_passes_only_the_selected_provider_key(
@@ -146,7 +147,12 @@ def test_app_requires_and_passes_only_the_selected_provider_key(
     monkeypatch,
 ):
     settings = make_settings(gitlab={"mode": "webhook"}, model={"provider": provider})
-    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY"):
+    for name in (
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GOOGLE_API_KEY",
+        "DEEPSEEK_API_KEY",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GITLAB_TOKEN", "test-pat")
     monkeypatch.setenv("GITLAB_WEBHOOK_TOKEN", "test-hook")
