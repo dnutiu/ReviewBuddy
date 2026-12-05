@@ -9,7 +9,7 @@ Tests live in `tests/`. Review prompts and skills live in `configuration.yaml` a
 ## Build, Test, and Development Commands
 
 - `uv sync --locked` installs the locked dependencies.
-- `uv run --locked python -m unittest discover -s tests` runs the test suite.
+- `uv run --locked pytest` runs the test suite.
 - `REVIEWBUDDY_CONFIG=configuration.yaml uv run --locked reviewbuddy` starts the service locally. Export the required credentials first.
 - `docker compose up --build` builds and runs the default polling deployment using `.env`. Follow `docs/user-guide.md` for a test run.
 - `uv build` creates the source distribution and wheel.
@@ -20,7 +20,7 @@ Use four spaces for indentation, `snake_case` for functions and modules, and `Pa
 
 ## Testing Guidelines
 
-Use `unittest` with `test_*.py` files and `test_*` methods. Use temporary databases and simulated GitLab or OpenAI responses so tests run without live credentials. Add focused regression cases for changed behavior, especially around retries, revision deduplication, or concurrent jobs.
+Use pytest with `test_*.py` files and `test_*` functions. Group tests by layer under `tests/unit/` and `tests/integration/`. Share setup with pytest fixtures. Use temporary databases and simulated GitLab or OpenAI responses so tests run without live credentials. Add focused regression cases for changed behavior, especially around retries, revision deduplication, or concurrent jobs.
 
 ## Commit & Pull Request Guidelines
 

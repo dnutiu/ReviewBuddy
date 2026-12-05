@@ -166,5 +166,7 @@ Restart the deployment after updating the ConfigMap or Secret.
   concrete adapters to the application, starts the coordinator, and starts the
   GitLab poller in polling mode.
 
-Run the local review regression tests with `uv run --locked python -m unittest
-discover -s tests`.
+Run the full test suite with `uv run --locked pytest`. To run one group, pass
+`tests/unit` or `tests/integration`. Integration tests use temporary Git
+repositories, SQLite databases, and local worker processes. GitLab and model
+responses are simulated, so the suite runs without Docker or service credentials.

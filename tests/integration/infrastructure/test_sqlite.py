@@ -1,0 +1,134 @@
+"""Verify persistence, legacy upgrades, and atomic queue claims."""
+
+import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import asdict
+from threading import Barrier
+from types import SimpleNamespace
+
+from reviewbuddy.application.publication import Note, PublicationPlan
+from reviewbuddy.application.repositories import Job, StoredReview
+from reviewbuddy.domain.reviews import DiffPosition
+from reviewbuddy.infrastructure.sqlite import SqliteProjectMemoryRepository, SqliteReviewRepository
+
+
+def test_claim_enforces_project_capacity_and_merge_request_exclusion(jobs, refs):
+    jobs.enqueue("first", 10, 1, refs.head_sha)
+    jobs.enqueue("same-mr", 10, 1, "3" * 40)
+    jobs.enqueue("second", 10, 2, refs.head_sha)
+    jobs.enqueue("third", 10, 3, refs.head_sha)
+    jobs.enqueue("other-project", 20, 1, refs.head_sha)
+
+    first = jobs.claim(max_per_project=2)
+    second = jobs.claim(max_per_project=2)
+    other = jobs.claim(max_per_project=2)
+    assert (first.key, second.key, other.key) == ("first", "second", "other-project")
+    assert jobs.claim(max_per_project=2) is None
+
+    jobs.finish(first)
+    assert jobs.claim(max_per_project=2).key == "same-mr"
+    jobs.finish(second)
+    assert jobs.claim(max_per_project=2).key == "third"
+
+
+def test_concurrent_claims_never_run_two_revisions_of_the_same_merge_request(jobs, refs):
+    jobs.enqueue("first", 10, 1, refs.head_sha)
+    jobs.enqueue("second", 10, 1, "3" * 40)
+    start = Barrier(2)
+
+    def claim():
+        start.wait(timeout=5)
+        return jobs.claim(max_per_project=2)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claims = [pool.submit(claim) for _ in range(2)]
+        active = [job for future in claims if (job := future.result(timeout=10)) is not None]
+
+    assert active == [Job("first", 10, 1, refs.head_sha, 1)]
+    jobs.finish(active[0])
+    assert jobs.claim(max_per_project=2) == Job("second", 10, 1, "3" * 40, 1)
+
+
+def test_claim_only_retries_after_the_delay(jobs, refs, monkeypatch):
+    now = 100
+    monkeypatch.setattr("reviewbuddy.infrastructure.sqlite.time", SimpleNamespace(time=lambda: now))
+    jobs.enqueue("delivery", 10, 1, refs.head_sha)
+    first = jobs.claim(max_per_project=1)
+    jobs.fail(first, 5)
+
+    now = 104
+    assert jobs.claim(max_per_project=1) is None
+
+    now = 105
+    assert jobs.claim(max_per_project=1) == Job("delivery", 10, 1, refs.head_sha, 2)
+
+
+def test_failure_notification_survives_restart_and_can_be_retried(tmp_path, refs):
+    old_path = tmp_path / "old-schema.sqlite3"
+    with closing(sqlite3.connect(old_path)) as db, db:
+        db.execute("""
+            CREATE TABLE jobs (
+                key TEXT NOT NULL, project_id INTEGER NOT NULL, iid INTEGER NOT NULL,
+                head TEXT NOT NULL, attempts INTEGER NOT NULL, available_at REAL NOT NULL,
+                state TEXT NOT NULL, PRIMARY KEY (project_id, key)
+            )
+        """)
+        db.execute("INSERT INTO jobs VALUES ('last-attempt', 10, 1, ?, 5, 0, 'running')", (refs.head_sha,))
+
+    upgraded = SqliteReviewRepository(old_path)
+    review = upgraded.claim(max_per_project=1)
+    assert review == Job("last-attempt", 10, 1, refs.head_sha, 6)
+    upgraded.queue_failure_comment(review, "Git fetch failed.")
+    assert upgraded.claim(max_per_project=1) == Job("last-attempt", 10, 1, refs.head_sha, 1, "Git fetch failed.")
+
+    reopened = SqliteReviewRepository(old_path)
+    assert reopened.claim(max_per_project=1) == Job("last-attempt", 10, 1, refs.head_sha, 2, "Git fetch failed.")
+
+
+def test_legacy_queue_recovers_running_jobs_and_publication_plans(tmp_path, jobs, refs):
+    legacy_path = tmp_path / "legacy.sqlite3"
+    position = {
+        "position_type": "text", **asdict(refs), "old_path": "old.conf", "new_path": "new.conf", "old_line": 5,
+    }
+    data = {
+        "findings": [{"body": "Finding", "position": position}],
+        "summary": "Summary", "verdict": "findings", "approve": False,
+    }
+    with closing(sqlite3.connect(legacy_path)) as db, db:
+        db.executescript("""
+            CREATE TABLE jobs (key, iid, head, attempts, available_at, state);
+            CREATE TABLE reviews (key, plan, done);
+        """)
+        db.execute("INSERT INTO jobs VALUES ('legacy-hook', 3, ?, 1, 0, 'running')", (refs.head_sha,))
+        db.execute("INSERT INTO reviews VALUES ('finished', ?, 1)", (json.dumps(data),))
+
+    jobs.import_project(legacy_path, 42)
+
+    job = jobs.claim(max_per_project=1)
+    assert job == Job("legacy-hook", 42, 3, refs.head_sha, 2)
+    plan = PublicationPlan(
+        [Note("Finding", DiffPosition(refs, "old.conf", "new.conf", "old", 5))], "Summary", "findings", False,
+    )
+    assert jobs.review("finished") == StoredReview(plan, True)
+    jobs.finish(job)
+
+    jobs.import_project(legacy_path, 42)
+    assert jobs.claim(max_per_project=1) is None
+
+
+def test_project_memory_keeps_recent_outcomes_isolated_by_namespace_and_project(tmp_path):
+    path = tmp_path / "memory.sqlite3"
+    memory = SqliteProjectMemoryRepository(path)
+    for index in range(10):
+        memory.record("origin-a", 42, "org/project", f"Review {index}")
+    memory.record("origin-b", 42, "org/project", "Another instance")
+    memory.record("origin-a", 84, "org/other", "Another project")
+
+    reopened = SqliteProjectMemoryRepository(path)
+
+    assert reopened.recall("origin-a", 42) == [f"Review {index}" for index in range(2, 10)]
+    assert reopened.recall("origin-b", 42) == ["Another instance"]
+    assert reopened.recall("origin-a", 84) == ["Another project"]
+    assert reopened.recall("origin-a", 100) == []
