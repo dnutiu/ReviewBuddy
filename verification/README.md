@@ -41,12 +41,13 @@ advisory verdict. Reference resolution and source reads are inputs to the model.
   and shares capacity and the MR lock with individual reviews. It assumes
   fair claims for repeatedly eligible jobs, eventual resolution of submitted
   work and orphaned children, and elapsed retry delays.
-- `ReviewPublication` models one saved plan for a diff identified by target
-  branch, base, start, and head. It models the marker read and remote write as
-  separate actions, represents approval acceptance with a head-SHA check, and
-  allows a timed-out request to finish after a retry starts. Its positive
-  checks cover saving before publication, notes for completed plans, and the
-  approval request policy.
+- `ReviewPublication` models a chunked review and final summary plan for a diff
+  identified by target branch, base, start, and head. Each chunk's findings are
+  saved and published before the final summary is saved and published. It models
+  the marker read and remote write as separate actions, represents approval
+  acceptance with a head-SHA check, and allows a timed-out request to finish
+  after a retry starts. Its positive checks cover saving chunks and final plans
+  before publication, notes for completed plans, and the approval request policy.
 - `StaleSummary.cfg` and `DuplicateMarker.cfg` each require TLC to find a
   specific counterexample. An ordinary note can land after the last revision
   check, and a timed-out POST can land after a retry's marker read. The Python

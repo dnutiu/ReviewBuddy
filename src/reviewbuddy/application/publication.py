@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from ..domain.merge_requests import DiffRefs
 from ..domain.reviews import (
     DiffPosition,
+    FindingDigest,
     ReviewDecision,
     Severity,
     Verdict,
@@ -40,6 +41,18 @@ class PublicationPlan:
     summary: str
     verdict: Verdict
     approve: bool
+
+
+@dataclass(frozen=True)
+class ChunkPlan:
+    """Keep one review part's verified notes, summary, verdict, and digests."""
+
+    findings: list[Note]
+    summary: str
+    verdict: Verdict
+    limitations: list[str]
+    severity_counts: dict[Severity, int]
+    digests: list[FindingDigest]
 
 
 def _safe_text(value: str, limit: int) -> str:
@@ -102,17 +115,13 @@ def failure_note(head: str, reason: str) -> Note:
     )
 
 
-def plan_publication(
-    decision: ReviewDecision,
-    refs: DiffRefs,
-    auto_approve: bool,
-    *,
-    duration_seconds: float | None = None,
-) -> PublicationPlan:
-    """Format the findings and summary, and flag clean reviews for approval."""
+def _format_finding_notes(
+    findings: list[VerifiedFinding],
+) -> tuple[list[Note], Counter[Severity]]:
+    """Format verified findings into GitLab notes and count their severities."""
     notes: list[Note] = []
     severity_counts: Counter[Severity] = Counter()
-    for verified in decision.findings:
+    for verified in findings:
         finding = verified.finding
         severity = finding.severity
         severity_counts[severity] += 1
@@ -127,16 +136,30 @@ def plan_publication(
             f"**Suggested fix** {_safe_text(finding.remediation, 1000)}"
         )
         notes.append(Note(body, verified.position, _suggestion_block(verified)))
+    return notes, severity_counts
 
+
+def _format_summary(
+    *,
+    verdict: Verdict,
+    finding_count: int,
+    severity_counts: Counter[Severity],
+    summary_text: str,
+    limitations: list[str],
+    refs: DiffRefs,
+    duration_seconds: float | None = None,
+    summary_limit: int = 700,
+) -> str:
+    """Render the final ReviewBuddy summary comment for a merge request."""
     commit = f"`{refs.head_sha[:12]}`"
-    if decision.verdict == "incomplete":
+    if verdict == "incomplete":
         heading = "Review incomplete"
         intro = f"I couldn’t complete my review of commit {commit}."
     else:
         heading = (
             "No actionable findings"
-            if decision.verdict == "clean"
-            else f"{len(notes)} actionable finding{'s' if len(notes) != 1 else ''}"
+            if verdict == "clean"
+            else f"{finding_count} actionable finding{'s' if finding_count != 1 else ''}"
         )
         intro = f"Thanks for the update! I reviewed commit {commit}."
     summary = f"**📝 ReviewBuddy · {heading}**\n\n{intro}"
@@ -147,16 +170,107 @@ def plan_publication(
             if severity_counts[severity]
         )
         summary += f"\n\n**Severity** {breakdown}"
-    if decision.summary.strip():
-        summary += f"\n\n{_safe_text(decision.summary, 700)}"
-    if decision.limitations:
+    if summary_text.strip():
+        summary += f"\n\n{_safe_text(summary_text, summary_limit)}"
+    if limitations:
         summary += "\n\n" + "\n".join(
-            f"- {_safe_text(reason, 500)}" for reason in decision.limitations[:10]
+            f"- {_safe_text(reason, 500)}" for reason in limitations[:10]
         )
-        if len(decision.limitations) > 10:
-            summary += f"\n- {len(decision.limitations) - 10} additional limitations"
+        if len(limitations) > 10:
+            summary += f"\n- {len(limitations) - 10} additional limitations"
     if duration_seconds is not None:
         summary += f"\n\n**Duration** {_format_duration(duration_seconds)}"
+    return summary
+
+
+def plan_chunk_publication(decision: ReviewDecision, refs: DiffRefs) -> ChunkPlan:
+    """Format one review part's verified findings and compact digests."""
+    notes, severity_counts = _format_finding_notes(decision.findings)
+    digests = [
+        FindingDigest(
+            verified.finding.path,
+            verified.finding.side,
+            verified.finding.line,
+            verified.finding.severity,
+            verified.finding.title,
+        )
+        for verified in decision.findings
+    ]
+    return ChunkPlan(
+        findings=notes,
+        summary=decision.summary,
+        verdict=decision.verdict,
+        limitations=list(decision.limitations),
+        severity_counts=dict(severity_counts),
+        digests=digests,
+    )
+
+
+def combine_chunk_publications(
+    chunks: list[ChunkPlan],
+    patch_limitations: list[str],
+    refs: DiffRefs,
+    auto_approve: bool,
+    *,
+    duration_seconds: float | None = None,
+) -> PublicationPlan:
+    """Merge completed chunk results into the final summary and approval decision."""
+    severity_counts: Counter[Severity] = Counter()
+    total_findings = 0
+    limitations = list(patch_limitations)
+    summaries: list[str] = []
+    for index, chunk in enumerate(chunks, 1):
+        severity_counts.update(chunk.severity_counts)
+        total_findings += len(chunk.findings)
+        limitations.extend(chunk.limitations)
+        if chunk.summary.strip():
+            summaries.append(f"Part {index}/{len(chunks)}: {chunk.summary.strip()}")
+    unique_limitations = list(dict.fromkeys(limitations))
+
+    if unique_limitations or any(chunk.verdict == "incomplete" for chunk in chunks):
+        verdict: Verdict = "incomplete"
+    elif total_findings:
+        verdict = "findings"
+    else:
+        verdict = "clean"
+
+    combined_summary = " ".join(summaries) if verdict != "incomplete" else ""
+    summary = _format_summary(
+        verdict=verdict,
+        finding_count=total_findings,
+        severity_counts=severity_counts,
+        summary_text=combined_summary,
+        limitations=unique_limitations,
+        refs=refs,
+        duration_seconds=duration_seconds,
+        summary_limit=1400,
+    )
+    return PublicationPlan(
+        findings=[],
+        summary=summary,
+        verdict=verdict,
+        approve=auto_approve and verdict == "clean",
+    )
+
+
+def plan_publication(
+    decision: ReviewDecision,
+    refs: DiffRefs,
+    auto_approve: bool,
+    *,
+    duration_seconds: float | None = None,
+) -> PublicationPlan:
+    """Format the findings and summary, and flag clean reviews for approval."""
+    notes, severity_counts = _format_finding_notes(decision.findings)
+    summary = _format_summary(
+        verdict=decision.verdict,
+        finding_count=len(notes),
+        severity_counts=severity_counts,
+        summary_text=decision.summary,
+        limitations=decision.limitations,
+        refs=refs,
+        duration_seconds=duration_seconds,
+    )
     return PublicationPlan(
         notes, summary, decision.verdict, auto_approve and decision.verdict == "clean"
     )

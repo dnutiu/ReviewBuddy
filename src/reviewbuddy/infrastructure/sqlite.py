@@ -9,7 +9,7 @@ from pathlib import Path
 
 from agno.learn.schemas import EntityMemory
 
-from ..application.publication import Note, PublicationPlan
+from ..application.publication import ChunkPlan, Note, PublicationPlan
 from ..application.repositories import (
     CompatibilityReport,
     CompatibilityRepository,
@@ -18,8 +18,10 @@ from ..application.repositories import (
     ProjectMemoryRepository,
     ReviewJobRepository,
     ReviewPlanRepository,
+    StoredChunk,
     StoredReview,
 )
+from ..domain.reviews import FindingDigest
 from .diff_position import decode_position, encode_position
 
 
@@ -52,6 +54,13 @@ class SqliteReviewRepository(
                     key TEXT PRIMARY KEY,
                     plan TEXT NOT NULL,
                     done INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS review_chunks (
+                    review_key TEXT NOT NULL,
+                    chunk_index INTEGER NOT NULL,
+                    plan TEXT NOT NULL,
+                    done INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (review_key, chunk_index)
                 );
                 CREATE TABLE IF NOT EXISTS compatibility_groups (
                     project_id INTEGER NOT NULL,
@@ -381,6 +390,77 @@ class SqliteReviewRepository(
         """Record that the plan has been fully published."""
         with self._connect() as db:
             db.execute("UPDATE reviews SET done = 1 WHERE key = ?", (key,))
+
+    def review_chunk(self, key: str, chunk_index: int) -> StoredChunk | None:
+        """Load a saved review part and rebuild its comment locations."""
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT plan, done FROM review_chunks WHERE review_key = ? AND chunk_index = ?",
+                (key, chunk_index),
+            ).fetchone()
+        if row is None:
+            return None
+        data = json.loads(row[0])
+        notes = [
+            Note(
+                item["body"],
+                decode_position(item["position"]) if item["position"] else None,
+                item.get("inline_suggestion"),
+            )
+            for item in data["findings"]
+        ]
+        digests = [FindingDigest(**item) for item in data.get("digests", [])]
+        plan = ChunkPlan(
+            findings=notes,
+            summary=data["summary"],
+            verdict=data["verdict"],
+            limitations=data.get("limitations", []),
+            severity_counts=data.get("severity_counts", {}),
+            digests=digests,
+        )
+        return StoredChunk(plan, bool(row[1]))
+
+    def save_review_chunk(self, key: str, chunk_index: int, plan: ChunkPlan) -> None:
+        """Save one review part's verified notes before publishing them."""
+        data = {
+            "findings": [
+                {
+                    "body": note.body,
+                    "position": encode_position(note.position)
+                    if note.position
+                    else None,
+                    "inline_suggestion": note.inline_suggestion,
+                }
+                for note in plan.findings
+            ],
+            "summary": plan.summary,
+            "verdict": plan.verdict,
+            "limitations": plan.limitations,
+            "severity_counts": plan.severity_counts,
+            "digests": [
+                {
+                    "path": digest.path,
+                    "side": digest.side,
+                    "line": digest.line,
+                    "severity": digest.severity,
+                    "title": digest.title,
+                }
+                for digest in plan.digests
+            ],
+        }
+        with self._connect() as db:
+            db.execute(
+                "INSERT INTO review_chunks (review_key, chunk_index, plan) VALUES (?, ?, ?)",
+                (key, chunk_index, json.dumps(data)),
+            )
+
+    def complete_review_chunk(self, key: str, chunk_index: int) -> None:
+        """Record that one review part's findings have been published."""
+        with self._connect() as db:
+            db.execute(
+                "UPDATE review_chunks SET done = 1 WHERE review_key = ? AND chunk_index = ?",
+                (key, chunk_index),
+            )
 
 
 class SqliteProjectMemoryRepository(ProjectMemoryRepository):

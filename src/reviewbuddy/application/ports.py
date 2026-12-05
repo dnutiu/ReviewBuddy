@@ -5,7 +5,7 @@ from contextlib import AbstractContextManager
 from typing import Protocol
 
 from ..domain.merge_requests import DiffRefs, MergeRequest, Project
-from ..domain.reviews import Patch, ReviewResult
+from ..domain.reviews import Patch, ReviewPartContext, ReviewResult
 from .publication import Note
 
 
@@ -80,7 +80,11 @@ class SourceRevision(Protocol):
         ...
 
     def patch(
-        self, *, max_files: int | None = None, max_patch_bytes: int | None = None
+        self,
+        *,
+        max_files: int | None = None,
+        max_patch_bytes: int | None = None,
+        max_file_bytes: int | None = None,
     ) -> Patch:
         """Read the changes and report any gaps in the patch."""
         ...
@@ -89,6 +93,10 @@ class SourceRevision(Protocol):
         self, path: str, revision: str, start_line: int, line_count: int
     ) -> str:
         """Read a range of lines from a file at the chosen revision."""
+        ...
+
+    def read_patch(self, path: str, start_hunk: int = 1, hunk_count: int = 5) -> str:
+        """Read numbered diff hunks for a changed file in this revision."""
         ...
 
     def list_files(self, prefix: str = "", offset: int = 0) -> str:
@@ -116,6 +124,8 @@ class ReviewEngine(Protocol):
         source: SourceRevision,
         patch: Patch,
         history: list[str],
+        *,
+        part_context: ReviewPartContext | None = None,
     ) -> ReviewResult:
         """Review the patch using the source files and previous project outcomes."""
         ...

@@ -466,11 +466,17 @@ Remove the MR references to mark the report inactive.
 - The default prompt prioritizes actionable regressions, with Agno skills for
   correctness, defensive security, and compatibility. ReviewBuddy sends diff
   and relevant source text to the configured model provider. Its code tools read
-  tracked Git blobs and paths, and reviewing a change never runs project code.
+  tracked Git blobs, paths, and diff hunks (`read_file`, `list_files`, and
+  `read_patch`), and reviewing a change never runs project code. Large diffs
+  are split into bounded parts sized from `model.context_tokens` (capped by
+  `review.max_patch_bytes` per part, 2 MB per file, and 10 parts per MR). Each
+  part runs in a fresh agent context, saves and publishes its findings in
+  `review_chunks`, and passes a short digest of prior findings to the next part.
 - The worker validates inline positions and rechecks the MR revision before
   publishing. If GitLab rejects an inline position, it publishes a regular note
-  with the file and line. SQLite persists the queue and publication plan.
-  Published notes have hidden markers so a retry can resume a partial review.
+  with the file and line. SQLite persists the queue, per-part chunk plans, and
+  the final publication plan. Published notes have hidden markers so a retry
+  can resume a partial review without re-running completed parts.
 - Failed reviews use exponential backoff for up to six attempts. Each retry asks
   the configured model for a concise, complete JSON result. After the last
   attempt, ReviewBuddy queues a GitLab comment with the commit and a sanitized

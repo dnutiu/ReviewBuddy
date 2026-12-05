@@ -6,18 +6,34 @@ import logging
 import time
 
 from ..domain.merge_requests import DiffRefs, MergeRequest, Project
-from ..domain.reviews import ReviewResult, evaluate_review
+from ..domain.reviews import (
+    MAX_FILE_PATCH_BYTES,
+    MAX_REVIEW_PARTS,
+    FileSummary,
+    FindingDigest,
+    Patch,
+    ReviewDecision,
+    ReviewPart,
+    ReviewPartContext,
+    ReviewResult,
+    evaluate_review,
+    split_patch,
+)
 from .ports import (
     CodeCheckout,
     MergeRequestGateway,
     MergeRequestUnavailable,
     ReviewEngine,
     ReviewFailure,
+    SourceRevision,
 )
 from .publication import (
+    ChunkPlan,
     Note,
     PublicationPlan,
+    combine_chunk_publications,
     failure_note,
+    plan_chunk_publication,
     plan_publication,
     started_note,
 )
@@ -53,6 +69,11 @@ def _review_scope(
 def _started_marker(key: str) -> str:
     """Build the marker for a review-started comment on one exact diff."""
     return hashlib.sha256(f"started:{key}".encode()).hexdigest() + ":0"
+
+
+def _part_scope_key(key: str, part_index: int) -> str:
+    """Derive a deterministic 64-hex marker prefix for one review part."""
+    return hashlib.sha256(f"{key}:part:{part_index}".encode()).hexdigest()
 
 
 def report_review_failure(
@@ -110,6 +131,7 @@ class ReviewMergeRequest:
         memory: ProjectMemoryRepository,
         origin: str,
         auto_approve: bool,
+        part_bytes: int = 120_000,
     ):
         """Store the services and settings used for each review."""
         self.merge_requests = merge_requests
@@ -119,6 +141,7 @@ class ReviewMergeRequest:
         self.memory = memory
         self.origin = origin
         self.auto_approve = auto_approve
+        self.part_bytes = part_bytes
 
     def run(self, job: Job) -> None:
         """Process one queued review and remember the outcome after publishing."""
@@ -144,11 +167,16 @@ class ReviewMergeRequest:
         if stored and stored.completed:
             return
 
+        published_findings = 0
         if stored:
             plan = stored.plan
+            published_findings = len(plan.findings)
         else:
             self._announce_started(job, refs, key)
-            plan = self._plan(project, mr, refs, namespace)
+            result = self._run_review_parts(job, project, mr, refs, namespace, key)
+            if result is None:
+                return
+            plan, published_findings = result
             self.plans.save_review(key, plan)
 
         if not self._publish(job, refs, mr.target_branch, key, plan):
@@ -159,7 +187,7 @@ class ReviewMergeRequest:
             project.id,
             project.path_with_namespace,
             f"MR !{job.iid}, commit {refs.head_sha[:12]}, base {refs.base_sha[:12]}: "
-            f"{plan.verdict}, {len(plan.findings)} published findings.",
+            f"{plan.verdict}, {published_findings} published findings.",
         )
         self.plans.complete_review(key)
         logger.info(
@@ -178,24 +206,179 @@ class ReviewMergeRequest:
             return
         self.merge_requests.publish(job.project_id, job.iid, started_note(refs), marker)
 
-    def _plan(
-        self, project: Project, mr: MergeRequest, refs: DiffRefs, namespace: str
-    ) -> PublicationPlan:
-        """Check out the code, review the patch, and prepare the notes."""
+    def _run_review_parts(
+        self,
+        job: Job,
+        project: Project,
+        mr: MergeRequest,
+        refs: DiffRefs,
+        namespace: str,
+        key: str,
+    ) -> tuple[PublicationPlan, int] | None:
+        """Check out the revision and review it in one run or multiple bounded parts."""
         started_at = time.monotonic()
         with self.checkout.checkout(project, mr.iid, refs) as source:
-            patch = source.patch()
-            if any(file.patch for file in patch.files):
-                history = self.memory.recall(namespace, project.id)
+            patch = source.patch(max_file_bytes=MAX_FILE_PATCH_BYTES)
+            parts = split_patch(patch, self.part_bytes, max_parts=MAX_REVIEW_PARTS)
+            if parts is None:
+                raise ReviewFailure(
+                    f"Diff too large for review (exceeds {MAX_REVIEW_PARTS} parts).",
+                    retryable=False,
+                )
+            if not parts:
+                plan = plan_publication(
+                    evaluate_review(ReviewResult("incomplete", "", []), patch, refs),
+                    refs,
+                    self.auto_approve,
+                    duration_seconds=time.monotonic() - started_at,
+                )
+                return plan, len(plan.findings)
+            history = self.memory.recall(namespace, project.id)
+            if len(parts) == 1:
                 result = self.engine.review(project, mr, source, patch, history)
+                plan = plan_publication(
+                    evaluate_review(result, patch, refs),
+                    refs,
+                    self.auto_approve,
+                    duration_seconds=time.monotonic() - started_at,
+                )
+                return plan, len(plan.findings)
+            return self._review_multiple_parts(
+                job=job,
+                project=project,
+                mr=mr,
+                refs=refs,
+                key=key,
+                source=source,
+                patch=patch,
+                parts=parts,
+                history=history,
+                started_at=started_at,
+            )
+
+    def _review_multiple_parts(
+        self,
+        *,
+        job: Job,
+        project: Project,
+        mr: MergeRequest,
+        refs: DiffRefs,
+        key: str,
+        source: SourceRevision,
+        patch: Patch,
+        parts: list[ReviewPart],
+        history: list[str],
+        started_at: float,
+    ) -> tuple[PublicationPlan, int] | None:
+        """Review each part in a fresh model run, saving and posting findings as each finishes."""
+        changed_files = [
+            FileSummary(
+                old_path=file.old_path,
+                new_path=file.new_path,
+                additions=len(file.additions),
+                removals=len(file.removals),
+                has_patch=bool(file.patch),
+            )
+            for file in patch.files
+        ]
+        validation_patch = Patch(files=patch.files, limitations=[])
+        prior_digests: list[FindingDigest] = []
+        seen_keys: set[tuple[str, str, int, str]] = set()
+        chunk_plans: list[ChunkPlan] = []
+
+        for part in parts:
+            part_key = _part_scope_key(key, part.index)
+            stored_chunk = self.plans.review_chunk(key, part.index)
+            if stored_chunk is None:
+                if part.index > 1 and not self._current(job, refs, mr.target_branch):
+                    return None
+                part_patch = Patch(files=part.files, limitations=patch.limitations)
+                part_context = ReviewPartContext(
+                    index=part.index,
+                    total=part.total,
+                    changed_files=changed_files,
+                    prior_findings=list(prior_digests),
+                )
+                result = self.engine.review(
+                    project,
+                    mr,
+                    source,
+                    part_patch,
+                    history,
+                    part_context=part_context,
+                )
+                decision = evaluate_review(result, validation_patch, refs)
+                unique_findings = [
+                    verified
+                    for verified in decision.findings
+                    if (
+                        verified.finding.path,
+                        verified.finding.side,
+                        verified.finding.line,
+                        verified.finding.title.casefold().strip(),
+                    )
+                    not in seen_keys
+                ]
+                deduped = ReviewDecision(
+                    decision.verdict,
+                    unique_findings,
+                    decision.summary,
+                    decision.limitations,
+                )
+                chunk_plan = plan_chunk_publication(deduped, refs)
+                self.plans.save_review_chunk(key, part.index, chunk_plan)
             else:
-                result = ReviewResult("incomplete", "", [])
-        return plan_publication(
-            evaluate_review(result, patch, refs),
+                chunk_plan = stored_chunk.plan
+
+            if stored_chunk is None or not stored_chunk.completed:
+                if not self._publish_notes(
+                    job, refs, mr.target_branch, part_key, chunk_plan.findings
+                ):
+                    return None
+                self.plans.complete_review_chunk(key, part.index)
+
+            for digest in chunk_plan.digests:
+                prior_digests.append(digest)
+                seen_keys.add(
+                    (
+                        digest.path,
+                        digest.side,
+                        digest.line,
+                        digest.title.casefold().strip(),
+                    )
+                )
+            chunk_plans.append(chunk_plan)
+
+        total_findings = sum(len(chunk.findings) for chunk in chunk_plans)
+        plan = combine_chunk_publications(
+            chunk_plans,
+            patch.limitations,
             refs,
             self.auto_approve,
             duration_seconds=time.monotonic() - started_at,
         )
+        return plan, total_findings
+
+    def _publish_notes(
+        self,
+        job: Job,
+        refs: DiffRefs,
+        target_branch: str,
+        marker_prefix: str,
+        notes: list[Note],
+    ) -> bool:
+        """Post unpublished finding notes for a review or review part."""
+        if not notes:
+            return True
+        published = self.merge_requests.published_markers(job.project_id, job.iid)
+        for index, note in enumerate(notes, 1):
+            marker = f"{marker_prefix}:{index}"
+            if marker in published:
+                continue
+            if not self._current(job, refs, target_branch):
+                return False
+            self.merge_requests.publish(job.project_id, job.iid, note, marker)
+        return True
 
     def _current(
         self, job: Job, refs: DiffRefs, target_branch: str

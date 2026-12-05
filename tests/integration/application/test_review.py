@@ -13,6 +13,7 @@ from reviewbuddy.application.ports import (
     MergeRequestGateway,
     MergeRequestUnavailable,
     ReviewEngine,
+    ReviewFailure,
 )
 from reviewbuddy.application.repositories import Job
 from reviewbuddy.application.review import (
@@ -470,6 +471,77 @@ def test_failure_comment_is_skipped_for_superseded_revision(
     gateway.publish.assert_not_called()
 
 
+def test_chunked_review_publishes_each_part_immediately_deduplicates_and_resumes(
+    reviewer, gateway, source, job, note_transport
+):
+    reviewer.part_bytes = 2_000
+    file_a = FileDiff("a.py", "a.py", "@@ -1 +1 @@\n+" + "a" * 1600, {1}, set())
+    file_b = FileDiff("b.py", "b.py", "@@ -1 +1 @@\n+" + "b" * 1600, {1}, set())
+    source.patch.return_value = Patch([file_a, file_b])
+
+    finding_a = Finding("high", "a.py", "new", 1, "Bug A", "Impact A.", "Fix A.")
+    finding_b = Finding("low", "b.py", "new", 1, "Bug B", "Impact B.", "Fix B.")
+    connect, accepted = note_transport
+    connect(lambda _request, body: accepted.append(body))
+
+    seen_contexts = []
+    published_when_part2_ran = []
+
+    def review_side_effect(project, mr, src, part_patch, history, *, part_context=None):
+        seen_contexts.append(part_context)
+        if part_context.index == 1:
+            return ReviewResult("findings", "Found Bug A.", [finding_a])
+        published_when_part2_ran.append(len(accepted))
+        if len(published_when_part2_ran) == 1:
+            raise ReviewFailure("Transient part 2 failure")
+        # Return finding_a again to verify cross-part deduplication.
+        return ReviewResult("findings", "Found Bug B.", [finding_a, finding_b])
+
+    reviewer.engine.review.side_effect = review_side_effect
+
+    with pytest.raises(ReviewFailure, match="Transient part 2 failure"):
+        reviewer.run(job)
+
+    # Part 1's finding was posted before part 2 even started.
+    assert published_when_part2_ran == [2]
+    assert len(accepted) == 2
+    assert "Review started" in accepted[0]
+    assert "Bug A" in accepted[1]
+
+    # Retry skips part 1 (reuses saved chunk) and finishes part 2 + summary.
+    reviewer.run(replace(job, attempts=2))
+
+    assert len(seen_contexts) == 3
+    assert [ctx.index for ctx in seen_contexts] == [1, 2, 2]
+    assert seen_contexts[1].prior_findings[0].title == "Bug A"
+    assert [f.new_path for f in seen_contexts[1].changed_files] == ["a.py", "b.py"]
+    assert len(accepted) == 4
+    assert "Bug B" in accepted[2]
+    assert "2 actionable findings" in accepted[3]
+    assert "🔴 1 high" in accepted[3]
+    assert "💡 1 low" in accepted[3]
+    assert "**Duration** " in accepted[3]
+    gateway.approve.assert_not_called()
+
+
+def test_chunked_review_fails_immediately_when_diff_exceeds_ten_parts(
+    reviewer, source, job
+):
+    reviewer.part_bytes = 2_000
+    source.patch.return_value = Patch(
+        [
+            FileDiff(f"f{i}.py", f"f{i}.py", "@@ -1 +1 @@\n+" + "x" * 1800, {1}, set())
+            for i in range(11)
+        ]
+    )
+
+    with pytest.raises(ReviewFailure, match="Diff too large") as error:
+        reviewer.run(job)
+
+    assert error.value.retryable is False
+    reviewer.engine.review.assert_not_called()
+
+
 def test_failure_comment_is_skipped_for_completed_review(reviewer, gateway, job):
     reviewer.run(job)
     gateway.publish.reset_mock()
@@ -479,3 +551,74 @@ def test_failure_comment_is_skipped_for_completed_review(reviewer, gateway, job)
     )
 
     gateway.publish.assert_not_called()
+
+
+def test_chunked_review_publishes_each_part_immediately_deduplicates_and_resumes(
+    reviewer, gateway, source, job, note_transport
+):
+    reviewer.part_bytes = 2_000
+    file_a = FileDiff("a.py", "a.py", "@@ -1 +1 @@\n+" + "a" * 1600, {1}, set())
+    file_b = FileDiff("b.py", "b.py", "@@ -1 +1 @@\n+" + "b" * 1600, {1}, set())
+    source.patch.return_value = Patch([file_a, file_b])
+
+    finding_a = Finding("high", "a.py", "new", 1, "Bug A", "Impact A.", "Fix A.")
+    finding_b = Finding("low", "b.py", "new", 1, "Bug B", "Impact B.", "Fix B.")
+    connect, accepted = note_transport
+    connect(lambda _request, body: accepted.append(body))
+
+    seen_contexts = []
+    published_when_part2_ran = []
+
+    def review_side_effect(project, mr, src, part_patch, history, *, part_context=None):
+        seen_contexts.append(part_context)
+        if part_context.index == 1:
+            return ReviewResult("findings", "Found Bug A.", [finding_a])
+        published_when_part2_ran.append(len(accepted))
+        if len(published_when_part2_ran) == 1:
+            raise ReviewFailure("Transient part 2 failure")
+        # Return finding_a again to verify cross-part deduplication.
+        return ReviewResult("findings", "Found Bug B.", [finding_a, finding_b])
+
+    reviewer.engine.review.side_effect = review_side_effect
+
+    with pytest.raises(ReviewFailure, match="Transient part 2 failure"):
+        reviewer.run(job)
+
+    # Part 1's finding was posted before part 2 even started.
+    assert published_when_part2_ran == [2]
+    assert len(accepted) == 2
+    assert "Review started" in accepted[0]
+    assert "Bug A" in accepted[1]
+
+    # Retry skips part 1 (reuses saved chunk) and finishes part 2 + summary.
+    reviewer.run(replace(job, attempts=2))
+
+    assert len(seen_contexts) == 3
+    assert [ctx.index for ctx in seen_contexts] == [1, 2, 2]
+    assert seen_contexts[1].prior_findings[0].title == "Bug A"
+    assert [f.new_path for f in seen_contexts[1].changed_files] == ["a.py", "b.py"]
+    assert len(accepted) == 4
+    assert "Bug B" in accepted[2]
+    assert "2 actionable findings" in accepted[3]
+    assert "🔴 1 high" in accepted[3]
+    assert "💡 1 low" in accepted[3]
+    assert "**Duration** " in accepted[3]
+    gateway.approve.assert_not_called()
+
+
+def test_chunked_review_fails_immediately_when_diff_exceeds_ten_parts(
+    reviewer, source, job
+):
+    reviewer.part_bytes = 2_000
+    source.patch.return_value = Patch(
+        [
+            FileDiff(f"f{i}.py", f"f{i}.py", "@@ -1 +1 @@\n+" + "x" * 1800, {1}, set())
+            for i in range(11)
+        ]
+    )
+
+    with pytest.raises(ReviewFailure, match="Diff too large") as error:
+        reviewer.run(job)
+
+    assert error.value.retryable is False
+    reviewer.engine.review.assert_not_called()

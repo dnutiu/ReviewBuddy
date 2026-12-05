@@ -8,9 +8,9 @@ from dataclasses import asdict
 from threading import Barrier
 from types import SimpleNamespace
 
-from reviewbuddy.application.publication import Note, PublicationPlan
-from reviewbuddy.application.repositories import Job, StoredReview
-from reviewbuddy.domain.reviews import DiffPosition
+from reviewbuddy.application.publication import ChunkPlan, Note, PublicationPlan
+from reviewbuddy.application.repositories import Job, StoredChunk, StoredReview
+from reviewbuddy.domain.reviews import DiffPosition, FindingDigest
 from reviewbuddy.infrastructure.sqlite import (
     SqliteProjectMemoryRepository,
     SqliteReviewRepository,
@@ -240,3 +240,33 @@ def test_project_memory_keeps_recent_outcomes_isolated_by_namespace_and_project(
     assert reopened.recall("origin-b", 42) == ["Another instance"]
     assert reopened.recall("origin-a", 84) == ["Another project"]
     assert reopened.recall("origin-a", 100) == []
+
+
+def test_review_chunks_persist_positions_digests_and_completion_across_reopen(
+    tmp_path, refs
+):
+    path = tmp_path / "chunks.sqlite3"
+    repo = SqliteReviewRepository(path)
+    chunk = ChunkPlan(
+        findings=[
+            Note(
+                "Finding body",
+                DiffPosition(refs, "a.py", "a.py", "new", 10),
+                "````suggestion:-0+0\nfixed()\n````",
+            )
+        ],
+        summary="Part 1 summary",
+        verdict="findings",
+        limitations=[],
+        severity_counts={"high": 1},
+        digests=[FindingDigest("a.py", "new", 10, "high", "Bug")],
+    )
+
+    repo.save_review_chunk("review-key", 1, chunk)
+    reopened = SqliteReviewRepository(path)
+    assert reopened.review_chunk("review-key", 1) == StoredChunk(chunk, False)
+
+    reopened.complete_review_chunk("review-key", 1)
+    assert SqliteReviewRepository(path).review_chunk("review-key", 1) == StoredChunk(
+        chunk, True
+    )

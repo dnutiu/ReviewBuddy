@@ -28,8 +28,11 @@ from reviewbuddy.domain.compatibility import CompatibilityResult
 from reviewbuddy.domain.reviews import (
     CodeSuggestion,
     FileDiff,
+    FileSummary,
     Finding,
+    FindingDigest,
     Patch,
+    ReviewPartContext,
     ReviewResult,
 )
 from reviewbuddy.infrastructure.agno import (
@@ -312,7 +315,11 @@ def test_engine_sends_bounded_review_context_and_converts_structured_findings(
 
     assert result == ReviewResult("findings", "One finding", [finding])
     options = agent.call_args.kwargs
-    assert options["tools"] == [source.read_file, source.list_files]
+    assert options["tools"] == [
+        source.read_file,
+        source.list_files,
+        source.read_patch,
+    ]
     assert options["tool_call_limit"] == 5
     assert options["output_schema"] is ReviewResponse
     assert "consecutive added lines" in options["instructions"][-1]
@@ -536,3 +543,48 @@ def test_engine_logs_error_diagnostics_on_empty_json_response(
         and "tool_calls=1" in record.message
         for record in caplog.records
     )
+
+
+def test_engine_includes_part_context_and_prior_findings_for_split_reviews(
+    agent, make_settings, project, merge_request, source
+):
+    agent.return_value.run.return_value = SimpleNamespace(
+        status=RunStatus.completed,
+        content=ReviewResponse(verdict="clean", summary="Part 2 clean.", findings=[]),
+    )
+    part_context = ReviewPartContext(
+        index=2,
+        total=3,
+        changed_files=[
+            FileSummary("a.py", "a.py", 10, 2, True),
+            FileSummary("b.py", "b.py", 5, 0, True),
+        ],
+        prior_findings=[FindingDigest("a.py", "new", 4, "high", "Null deref")],
+    )
+
+    result = AgnoReviewEngine(make_settings(), "fake-key").review(
+        project,
+        merge_request,
+        source,
+        Patch([FileDiff("b.py", "b.py", "@@ -1 +1 @@\n+x")]),
+        [],
+        part_context=part_context,
+    )
+
+    assert result == ReviewResult("clean", "Part 2 clean.", [])
+    instructions = " ".join(agent.call_args.kwargs["instructions"])
+    assert "part 2 of 3" in instructions
+    assert "read_patch" in instructions
+    prompt = agent.return_value.run.call_args.args[0]
+    payload = json.loads(prompt.split("\n\n", 1)[1])
+    assert payload["review_part"] == {"index": 2, "total": 3}
+    assert payload["all_changed_files"][0]["new_path"] == "a.py"
+    assert payload["prior_part_findings"] == [
+        {
+            "path": "a.py",
+            "side": "new",
+            "line": 4,
+            "severity": "high",
+            "title": "Null deref",
+        }
+    ]

@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Protocol
 
-from .publication import PublicationPlan
+from .publication import ChunkPlan, PublicationPlan
 
 
 @dataclass(frozen=True)
@@ -64,6 +64,14 @@ class StoredReview:
     completed: bool
 
 
+@dataclass(frozen=True)
+class StoredChunk:
+    """Pair a saved review part plan with its publication completion state."""
+
+    plan: ChunkPlan
+    completed: bool
+
+
 class ReviewJobRepository(Protocol):
     """Store webhook jobs and track their progress through the worker queue."""
 
@@ -109,6 +117,18 @@ class ReviewPlanRepository(Protocol):
 
     def complete_review(self, key: str) -> None:
         """Mark a saved plan as fully published."""
+        ...
+
+    def review_chunk(self, key: str, chunk_index: int) -> StoredChunk | None:
+        """Look up a saved review part and its publication state."""
+        ...
+
+    def save_review_chunk(self, key: str, chunk_index: int, plan: ChunkPlan) -> None:
+        """Store one review part's findings before publishing them."""
+        ...
+
+    def complete_review_chunk(self, key: str, chunk_index: int) -> None:
+        """Mark one review part as fully published."""
         ...
 
 

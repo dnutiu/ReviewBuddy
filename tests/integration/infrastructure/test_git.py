@@ -108,6 +108,35 @@ def test_source_reads_the_requested_commit_and_only_regular_text_files(repositor
     )
     assert source.list_files("docs/") == "docs/notes.txt"
     assert source.list_files("docs/", offset=1) == "No matching paths."
+    hunk_view = source.read_patch("renamed.txt", start_hunk=1, hunk_count=5)
+    assert "[Hunks 1-1 of 1]" in hunk_view
+    assert "+changed line 08" in hunk_view
+    assert (
+        source.read_patch("renamed.txt", start_hunk=2)
+        == "The requested hunk is outside the patch (1 hunks total)."
+    )
+    assert source.read_patch("image.bin") == "This file is binary."
+    assert (
+        source.read_patch("../escape.txt")
+        == "Use a repository-relative tracked file path."
+    )
+
+
+def test_git_diff_with_per_file_cap_skips_only_oversized_file(repository):
+    path, refs = repository
+    (path / "huge.txt").write_text("Z" * 2500 + "\n")
+    (path / "z_small.txt").write_text("small change\n")
+    refs = replace(refs, head_sha=commit(path, "Huge and small"))
+
+    patch = GitRevision(
+        path, refs, ReviewConfig(max_files=1, max_patch_bytes=2000)
+    ).patch(max_file_bytes=2000)
+
+    assert "Patch exceeded the 2 MB per-file limit for huge.txt." in patch.limitations
+    files = {file.new_path: file for file in patch.files}
+    assert files["huge.txt"].patch == ""
+    assert "+small change" in files["z_small.txt"].patch
+    assert "+changed line 08" in files["renamed.txt"].patch
 
 
 @pytest.fixture

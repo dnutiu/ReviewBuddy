@@ -15,7 +15,8 @@ from ..application.repositories import Job
 from ..application.review import ReviewMergeRequest, report_review_failure
 from ..application.worker import JobFailure, TaskResult
 from ..config import Settings
-from .agno import AgnoReviewEngine
+from ..domain.reviews import part_patch_bytes
+from .agno import AgnoReviewEngine, effective_context_tokens
 from .git import GitCheckout, merge_request_lock_path
 from .gitlab import GitLabGateway
 from .sqlite import SqliteProjectMemoryRepository, SqliteReviewRepository
@@ -138,6 +139,10 @@ class ReviewTask:
                 memory=self.memory,
                 origin=self.origin,
                 auto_approve=config.auto_approve,
+                part_bytes=part_patch_bytes(
+                    effective_context_tokens(self.settings.model),
+                    config.max_patch_bytes,
+                ),
             ).run(job)
         finally:
             gitlab.close()
