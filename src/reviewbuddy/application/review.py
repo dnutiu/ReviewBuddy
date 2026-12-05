@@ -218,9 +218,9 @@ class ReviewMergeRequest:
             if not self._current(job, refs, target_branch):
                 return False
             summary += (
-                "\n\nApproved by ReviewBuddy."
+                "\n\n✅ I approved this revision."
                 if approved
-                else "\n\nGitLab declined the approval. A human can review the approval rules."
+                else "\n\nGitLab declined the approval. Please check the approval rules."
             )
         self.merge_requests.publish(job.project_id, job.iid, Note(summary), marker)
         return True

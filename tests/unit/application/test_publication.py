@@ -35,6 +35,10 @@ def test_summary_escapes_markup_and_reports_the_number_of_omitted_limitations(re
 
     plan = plan_publication(decision, refs, auto_approve=True)
 
+    assert plan.summary.startswith("**📝 ReviewBuddy · Review incomplete**")
+    assert f"I couldn’t complete my review of commit `{refs.head_sha[:12]}`." in (
+        plan.summary.splitlines()
+    )
     assert "Check &lt;tag&gt; and \\`literal\\`." in plan.summary
     assert "- Limit 9\n- 2 additional limitations" in plan.summary
     assert "Limit 10" not in plan.summary
@@ -55,13 +59,23 @@ def test_summary_counts_findings_in_descending_severity_order(refs, verdict):
             ),
             None,
         )
-        for index, severity in enumerate(("low", "high", "critical", "high"))
+        for index, severity in enumerate(("low", "high", "critical", "high", "medium"))
     ]
     decision = ReviewDecision(verdict, findings, "", [])
 
     plan = plan_publication(decision, refs, auto_approve=True)
 
-    assert "**Severity** 1 critical, 2 high, 1 low" in plan.summary.splitlines()
+    assert (
+        "**Severity** 🚨 1 critical, 🔴 2 high, ⚠️ 1 medium, 💡 1 low"
+        in plan.summary.splitlines()
+    )
+    assert [note.body.splitlines()[0] for note in plan.findings] == [
+        "**💡 [LOW]** Missing default",
+        "**🔴 [HIGH]** Missing default",
+        "**🚨 [CRITICAL]** Missing default",
+        "**🔴 [HIGH]** Missing default",
+        "**⚠️ [MEDIUM]** Missing default",
+    ]
 
 
 def test_file_level_finding_has_no_inline_position_or_approval(refs):
@@ -80,7 +94,7 @@ def test_file_level_finding_has_no_inline_position_or_approval(refs):
 
     assert not plan.approve
     assert "1 actionable finding" in plan.summary
-    assert "**Severity** 1 medium" in plan.summary.splitlines()
+    assert "**Severity** ⚠️ 1 medium" in plan.summary.splitlines()
     (note,) = plan.findings
     assert note.position is None
     assert "**Location** change.md" in note.body.splitlines()
@@ -90,6 +104,7 @@ def test_failure_note_collapses_whitespace_escapes_markup_and_limits_the_reason(
     note = failure_note(refs.head_sha, "<retry>\n *failed* " + "x" * 600)
 
     assert note.position is None
+    assert note.body.startswith("**⚠️ ReviewBuddy · Review failed**")
     assert f"`{refs.head_sha[:12]}`" in note.body
     expected_prefix = r"**Reason** &lt;retry&gt; \*failed\* "
     assert note.body.splitlines()[-1] == expected_prefix + "x" * (

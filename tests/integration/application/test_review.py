@@ -85,7 +85,7 @@ def reviewer(gateway, source, jobs, tmp_path):
 @pytest.mark.parametrize(
     ("approved", "expected"),
     [
-        (True, "Approved by ReviewBuddy."),
+        (True, "✅ I approved this revision."),
         (False, "GitLab declined the approval."),
     ],
 )
@@ -98,7 +98,10 @@ def test_clean_review_approves_the_reviewed_sha(
 
     gateway.approve.assert_called_once_with(job.project_id, job.iid, job.head)
     gateway.publish.assert_called_once()
-    assert expected in gateway.publish.call_args.args[2].body
+    summary = gateway.publish.call_args.args[2].body
+    assert summary.startswith("**📝 ReviewBuddy · No actionable findings**")
+    assert "Thanks for the update!" in summary
+    assert expected in summary
 
 
 def test_incomplete_diff_never_approves(reviewer, gateway, source, job):
@@ -270,7 +273,7 @@ def test_summary_can_land_after_revision_changes(
     reviewer.run(job)
 
     assert len(accepted) == 1
-    assert f"Reviewed commit `{refs.head_sha[:12]}`" in accepted[0]
+    assert f"I reviewed commit `{refs.head_sha[:12]}`" in accepted[0]
     (stale,) = revision_at_acceptance
     assert not stale.matches_revision(refs, merge_request.target_branch)
 

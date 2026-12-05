@@ -8,7 +8,13 @@ from dataclasses import dataclass
 from ..domain.merge_requests import DiffRefs
 from ..domain.reviews import DiffPosition, ReviewDecision, Severity, Verdict
 
-SEVERITY_ORDER: tuple[Severity, ...] = ("critical", "high", "medium", "low")
+# List the most serious findings first in the summary.
+SEVERITY_EMOJI: dict[Severity, str] = {
+    "critical": "🚨",
+    "high": "🔴",
+    "medium": "⚠️",
+    "low": "💡",
+}
 
 
 @dataclass(frozen=True)
@@ -38,8 +44,8 @@ def _safe_text(value: str, limit: int) -> str:
 def failure_note(head: str, reason: str) -> Note:
     """Explain which commit failed review and why."""
     return Note(
-        "**ReviewBuddy · Review failed**\n\n"
-        f"Review of commit `{head[:12]}` failed after retries.\n\n"
+        "**⚠️ ReviewBuddy · Review failed**\n\n"
+        f"I couldn’t finish reviewing commit `{head[:12]}` after several attempts.\n\n"
         f"**Reason** {_safe_text(reason, 500)}"
     )
 
@@ -52,29 +58,36 @@ def plan_publication(
     severity_counts: Counter[Severity] = Counter()
     for verified in decision.findings:
         finding = verified.finding
-        severity_counts[finding.severity] += 1
+        severity = finding.severity
+        severity_counts[severity] += 1
         location = _safe_text(finding.path, 500)
         if finding.line > 0:
             location += f" · {finding.side} line {finding.line}"
         body = (
-            f"**[{finding.severity.upper()}]** {_safe_text(finding.title, 180)}\n\n"
+            f"**{SEVERITY_EMOJI[severity]} [{severity.upper()}]** "
+            f"{_safe_text(finding.title, 180)}\n\n"
             f"**Location** {location}\n\n"
             f"**Impact** {_safe_text(finding.explanation, 1600)}\n\n"
             f"**Suggested fix** {_safe_text(finding.remediation, 1000)}"
         )
         notes.append(Note(body, verified.position))
 
+    commit = f"`{refs.head_sha[:12]}`"
     if decision.verdict == "incomplete":
         heading = "Review incomplete"
-    elif decision.verdict == "clean":
-        heading = "No actionable findings"
+        intro = f"I couldn’t complete my review of commit {commit}."
     else:
-        heading = f"{len(notes)} actionable finding{'s' if len(notes) != 1 else ''}"
-    summary = f"**ReviewBuddy · {heading}**\n\nReviewed commit `{refs.head_sha[:12]}`."
+        heading = (
+            "No actionable findings"
+            if decision.verdict == "clean"
+            else f"{len(notes)} actionable finding{'s' if len(notes) != 1 else ''}"
+        )
+        intro = f"Thanks for the update! I reviewed commit {commit}."
+    summary = f"**📝 ReviewBuddy · {heading}**\n\n{intro}"
     if severity_counts:
         breakdown = ", ".join(
-            f"{severity_counts[severity]} {severity}"
-            for severity in SEVERITY_ORDER
+            f"{emoji} {severity_counts[severity]} {severity}"
+            for severity, emoji in SEVERITY_EMOJI.items()
             if severity_counts[severity]
         )
         summary += f"\n\n**Severity** {breakdown}"
