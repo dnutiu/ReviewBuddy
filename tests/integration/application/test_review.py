@@ -1,9 +1,11 @@
 """Exercise the review workflow with SQLite and simulated external services."""
 
-from contextlib import nullcontext
+import json
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from unittest.mock import Mock, call
 
+import httpx
 import pytest
 
 from reviewbuddy.application.ports import CodeCheckout, MergeRequestGateway, MergeRequestUnavailable, ReviewEngine
@@ -157,6 +159,99 @@ def test_resume_after_inline_thread_was_accepted(reviewer, gateway, refs, job):
     gateway.publish.assert_called_once()
     assert "1 actionable finding" in gateway.publish.call_args.args[2].body
     gateway.approve.assert_not_called()
+
+
+@pytest.fixture
+def note_transport(gitlab_gateway, gateway, job):
+    """Run publication through the HTTP adapter with an in-memory GitLab note list."""
+    accepted: list[str] = []
+    mr_path = f"/api/v4/projects/{job.project_id}/merge_requests/{job.iid}"
+
+    def connect(post_note):
+        def handle(request):
+            if request.method == "GET" and request.url.path == "/api/v4/user":
+                return httpx.Response(200, json={"id": 1})
+            if request.method == "GET" and request.url.path == f"{mr_path}/discussions":
+                notes = [{"author": {"id": 1}, "body": body} for body in accepted]
+                return httpx.Response(200, json=[{"notes": notes}])
+            if request.method == "POST" and request.url.path in {
+                f"{mr_path}/notes", f"{mr_path}/discussions"
+            }:
+                post_note(request, json.loads(request.content)["body"])
+                return httpx.Response(201, json={})
+            pytest.fail(f"Unexpected GitLab request: {request.method} {request.url.path}")
+
+        gitlab = gitlab_gateway(handle)
+        gateway.published_markers.side_effect = gitlab.published_markers
+        gateway.publish.side_effect = gitlab.publish
+        clients.callback(gitlab.close)
+
+    with ExitStack() as clients:
+        yield connect, accepted
+
+
+@pytest.mark.parametrize("retarget", [False, True], ids=["new-head", "same-head-retarget"])
+def test_summary_can_land_after_revision_changes(
+    reviewer, gateway, merge_request, refs, job, note_transport, retarget
+):
+    """Replay the stale summary race in StaleSummary.cfg."""
+    reviewer.auto_approve = False
+    connect, accepted = note_transport
+    current = merge_request
+    revision_at_acceptance = []
+    gateway.merge_request.side_effect = lambda *_: current
+
+    def post_note(_request, body):
+        nonlocal current
+        if retarget:
+            current = replace(
+                merge_request, target_branch="release", diff_refs=replace(refs, start_sha="3" * 40)
+            )
+        else:
+            new_head = "3" * 40
+            current = replace(merge_request, sha=new_head, diff_refs=replace(refs, head_sha=new_head))
+        accepted.append(body)
+        revision_at_acceptance.append(current)
+
+    connect(post_note)
+    reviewer.run(job)
+
+    assert len(accepted) == 1
+    assert f"Reviewed commit `{refs.head_sha[:12]}`" in accepted[0]
+    stale, = revision_at_acceptance
+    assert not stale.matches_revision(refs, merge_request.target_branch)
+
+
+def test_retry_can_duplicate_marker_while_original_post_is_in_flight(reviewer, job, note_transport):
+    """Replay the overlapping POST requests in DuplicateMarker.cfg."""
+    finding = Finding(
+        severity="medium", path="old.conf", side="old", line=5, title="Removed fallback",
+        explanation="Clients fail.", remediation="Keep the fallback.",
+    )
+    reviewer.engine.review.return_value = ReviewResult("findings", "", [finding])
+    connect, accepted = note_transport
+    pending = None
+
+    def post_note(http_request, body):
+        nonlocal pending
+        if http_request.url.path.endswith("/notes"):
+            accepted.append(body)
+        elif pending is None:
+            pending = body
+            raise httpx.ReadTimeout("The first POST is still in flight", request=http_request)
+        else:
+            accepted.extend((pending, body))
+
+    connect(post_note)
+    with pytest.raises(httpx.ReadTimeout):
+        reviewer.run(job)
+    reviewer.run(replace(job, attempts=2))
+
+    original, duplicate, summary = accepted
+    assert original == duplicate
+    assert "<!-- reviewbuddy:" in original
+    assert "1 actionable finding" in summary
+    reviewer.engine.review.assert_called_once()
 
 
 def test_equal_mr_iids_and_revisions_are_reviewed_separately(reviewer, gateway, merge_request, job):

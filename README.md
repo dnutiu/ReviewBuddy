@@ -141,6 +141,12 @@ replica per data directory. The replica owns the SQLite queue and runs its own
 process pool.
 Restart the deployment after updating the ConfigMap or Secret.
 
+## Verify changes
+
+GitLab CI runs the Python suites, Lean proofs, and TLA+ model checks in parallel.
+See the [verification guide](verification/README.md) for local commands and the
+properties they check.
+
 ## Review lifecycle and memory
 
 - Webhooks queue opens, reopens, new commits, target branch changes, and
