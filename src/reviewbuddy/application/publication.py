@@ -72,6 +72,27 @@ def _suggestion_block(verified: VerifiedFinding) -> str | None:
     return f"{fence}suggestion:-{above}+{below}\n{replacement}{fence}"
 
 
+def _format_duration(seconds: float) -> str:
+    """Format an elapsed review duration in human-readable units."""
+    elapsed = max(0.0, seconds)
+    if round(elapsed, 1) < 60:
+        return f"{elapsed:.1f}s"
+    minutes, secs = divmod(round(elapsed), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h {minutes}m {secs}s"
+    return f"{minutes}m {secs}s"
+
+
+def started_note(refs: DiffRefs) -> Note:
+    """Announce that ReviewBuddy has started reviewing the merge request diff."""
+    return Note(
+        "**👀 ReviewBuddy · Review started**\n\n"
+        f"I started reviewing commit `{refs.head_sha[:12]}` "
+        f"(diff `{refs.base_sha[:12]}..{refs.head_sha[:12]}`)."
+    )
+
+
 def failure_note(head: str, reason: str) -> Note:
     """Explain which commit failed review and why."""
     return Note(
@@ -82,7 +103,11 @@ def failure_note(head: str, reason: str) -> Note:
 
 
 def plan_publication(
-    decision: ReviewDecision, refs: DiffRefs, auto_approve: bool
+    decision: ReviewDecision,
+    refs: DiffRefs,
+    auto_approve: bool,
+    *,
+    duration_seconds: float | None = None,
 ) -> PublicationPlan:
     """Format the findings and summary, and flag clean reviews for approval."""
     notes: list[Note] = []
@@ -130,6 +155,8 @@ def plan_publication(
         )
         if len(decision.limitations) > 10:
             summary += f"\n- {len(decision.limitations) - 10} additional limitations"
+    if duration_seconds is not None:
+        summary += f"\n\n**Duration** {_format_duration(duration_seconds)}"
     return PublicationPlan(
         notes, summary, decision.verdict, auto_approve and decision.verdict == "clean"
     )

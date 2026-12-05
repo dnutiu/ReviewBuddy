@@ -98,10 +98,13 @@ def test_clean_review_approves_the_reviewed_sha(
     reviewer.run(job)
 
     gateway.approve.assert_called_once_with(job.project_id, job.iid, job.head)
-    gateway.publish.assert_called_once()
-    summary = gateway.publish.call_args.args[2].body
+    assert len(gateway.publish.call_args_list) == 2
+    started = gateway.publish.call_args_list[0].args[2].body
+    summary = gateway.publish.call_args_list[1].args[2].body
+    assert started.startswith("**👀 ReviewBuddy · Review started**")
     assert summary.startswith("**📝 ReviewBuddy · No actionable findings**")
     assert "Thanks for the update!" in summary
+    assert "**Duration** " in summary
     assert expected in summary
 
 
@@ -111,7 +114,7 @@ def test_incomplete_diff_never_approves(reviewer, gateway, source, job):
     reviewer.run(job)
 
     gateway.approve.assert_not_called()
-    assert "Review incomplete" in gateway.publish.call_args.args[2].body
+    assert "Review incomplete" in gateway.publish.call_args_list[-1].args[2].body
 
 
 def test_empty_patch_skips_the_engine_and_publishes_an_incomplete_review(
@@ -127,7 +130,7 @@ def test_empty_patch_skips_the_engine_and_publishes_an_incomplete_review(
     gateway.approve.assert_not_called()
     assert (
         "The merge request has no file changes."
-        in gateway.publish.call_args.args[2].body
+        in gateway.publish.call_args_list[-1].args[2].body
     )
 
 
@@ -138,7 +141,8 @@ def test_new_diff_with_same_head_is_stale(reviewer, gateway, merge_request, refs
     reviewer.run(job)
 
     gateway.approve.assert_not_called()
-    gateway.publish.assert_not_called()
+    gateway.publish.assert_called_once()
+    assert "Review started" in gateway.publish.call_args.args[2].body
 
 
 @pytest.mark.parametrize("missing", ["diff_refs", "sha"])
@@ -159,7 +163,8 @@ def test_pending_approval_resumes_the_saved_plan(reviewer, gateway, merge_reques
     with pytest.raises(DiffPending, match="still preparing"):
         reviewer.run(job)
     gateway.approve.assert_not_called()
-    gateway.publish.assert_not_called()
+    gateway.publish.assert_called_once()
+    assert "Review started" in gateway.publish.call_args.args[2].body
 
     gateway.merge_request.return_value = merge_request
     reviewer.run(job)
@@ -167,7 +172,9 @@ def test_pending_approval_resumes_the_saved_plan(reviewer, gateway, merge_reques
 
     reviewer.engine.review.assert_called_once()
     gateway.approve.assert_called_once()
-    gateway.publish.assert_called_once()
+    assert len(gateway.publish.call_args_list) == 2
+    assert "Review started" in gateway.publish.call_args_list[0].args[2].body
+    assert "No actionable findings" in gateway.publish.call_args_list[1].args[2].body
 
 
 def test_revision_changes_during_approval(reviewer, gateway, merge_request, job):
@@ -177,7 +184,8 @@ def test_revision_changes_during_approval(reviewer, gateway, merge_request, job)
     reviewer.run(job)
 
     gateway.approve.assert_called_once()
-    gateway.publish.assert_not_called()
+    gateway.publish.assert_called_once()
+    assert "Review started" in gateway.publish.call_args.args[2].body
     assert reviewer.memory.recall("gitlab_test_namespace_7", job.project_id) == []
 
 
@@ -192,11 +200,11 @@ def test_resume_after_inline_thread_was_accepted(reviewer, gateway, refs, job):
         remediation="Preserve the fallback.",
     )
     reviewer.engine.review.return_value = ReviewResult("findings", "", [finding])
-    gateway.publish.side_effect = TimeoutError
+    gateway.publish.side_effect = [None, TimeoutError]
     with pytest.raises(TimeoutError):
         reviewer.run(job)
 
-    _, _, note, marker = gateway.publish.call_args.args
+    _, _, note, marker = gateway.publish.call_args_list[1].args
     assert note.position == DiffPosition(refs, "old.conf", "new.conf", "old", 5)
     gateway.published_markers.return_value = {marker}
     gateway.publish.reset_mock(side_effect=True)
@@ -274,7 +282,8 @@ def test_inline_suggestion_is_published_from_the_saved_plan_after_retry(
         reviewer.run(job)
     reviewer.run(replace(job, attempts=2))
 
-    inline, summary = accepted
+    started, inline, summary = accepted
+    assert "Review started" in started
     assert inline_bodies == [inline, inline]
     assert "````suggestion:-0+0\ndefault_value = true\n````" in inline
     assert "<!-- reviewbuddy:" in inline
@@ -298,6 +307,9 @@ def test_summary_can_land_after_revision_changes(
 
     def post_note(_request, body):
         nonlocal current
+        if "Review started" in body:
+            accepted.append(body)
+            return
         if retarget:
             current = replace(
                 merge_request,
@@ -315,8 +327,9 @@ def test_summary_can_land_after_revision_changes(
     connect(post_note)
     reviewer.run(job)
 
-    assert len(accepted) == 1
-    assert f"I reviewed commit `{refs.head_sha[:12]}`" in accepted[0]
+    assert len(accepted) == 2
+    assert "Review started" in accepted[0]
+    assert f"I reviewed commit `{refs.head_sha[:12]}`" in accepted[1]
     (stale,) = revision_at_acceptance
     assert not stale.matches_revision(refs, merge_request.target_branch)
 
@@ -355,7 +368,8 @@ def test_retry_can_duplicate_marker_while_original_post_is_in_flight(
         reviewer.run(job)
     reviewer.run(replace(job, attempts=2))
 
-    original, duplicate, summary = accepted
+    started, original, duplicate, summary = accepted
+    assert "Review started" in started
     assert original == duplicate
     assert "<!-- reviewbuddy:" in original
     assert "1 actionable finding" in summary
@@ -377,16 +391,36 @@ def test_equal_mr_iids_and_revisions_are_reviewed_separately(
         call(42, job.iid, job.head),
         call(84, job.iid, job.head),
     ]
-    assert [args[0] for args, _ in gateway.publish.call_args_list] == [42, 84]
+    assert [args[0] for args, _ in gateway.publish.call_args_list] == [42, 42, 84, 84]
     assert [args[0].id for args, _ in reviewer.checkout.checkout.call_args_list] == [
         42,
         84,
     ]
     assert [args[-1] for args, _ in reviewer.engine.review.call_args_list] == [[], []]
     assert (
-        gateway.publish.call_args_list[0].args[3]
-        != gateway.publish.call_args_list[1].args[3]
+        gateway.publish.call_args_list[1].args[3]
+        != gateway.publish.call_args_list[3].args[3]
     )
+
+
+def test_start_announcement_is_not_duplicated_when_review_retries_before_saving_plan(
+    reviewer, gateway, refs, job, note_transport
+):
+    connect, accepted = note_transport
+    connect(lambda _request, body: accepted.append(body))
+    reviewer.engine.review.side_effect = [
+        RuntimeError("Transient model error"),
+        ReviewResult("clean", "Clean.", []),
+    ]
+
+    with pytest.raises(RuntimeError, match="Transient model error"):
+        reviewer.run(job)
+    reviewer.run(replace(job, attempts=2))
+
+    started, summary = accepted
+    assert f"`{refs.head_sha[:12]}`" in started
+    assert f"`{refs.base_sha[:12]}..{refs.head_sha[:12]}`" in started
+    assert "No actionable findings" in summary
 
 
 def test_project_unavailable_to_service_account_is_not_reviewed(reviewer, gateway, job):

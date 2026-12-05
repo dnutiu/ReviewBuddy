@@ -2,7 +2,11 @@
 
 import pytest
 
-from reviewbuddy.application.publication import failure_note, plan_publication
+from reviewbuddy.application.publication import (
+    failure_note,
+    plan_publication,
+    started_note,
+)
 from reviewbuddy.domain.reviews import (
     CodeSuggestion,
     DiffPosition,
@@ -157,3 +161,26 @@ def test_failure_note_collapses_whitespace_escapes_markup_and_limits_the_reason(
     assert note.body.splitlines()[-1] == expected_prefix + "x" * (
         500 - len("<retry>\n *failed* ")
     )
+
+
+def test_started_note_mentions_the_commit_and_diff_range(refs):
+    note = started_note(refs)
+
+    assert note.position is None
+    assert note.body.startswith("**👀 ReviewBuddy · Review started**")
+    assert f"`{refs.head_sha[:12]}`" in note.body
+    assert f"`{refs.base_sha[:12]}..{refs.head_sha[:12]}`" in note.body
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [(12.34, "12.3s"), (59.96, "1m 0s"), (135.2, "2m 15s"), (3665.0, "1h 1m 5s")],
+)
+def test_summary_includes_formatted_review_duration(refs, seconds, expected):
+    decision = ReviewDecision("clean", [], "", [])
+
+    plan = plan_publication(
+        decision, refs, auto_approve=False, duration_seconds=seconds
+    )
+
+    assert f"**Duration** {expected}" in plan.summary.splitlines()

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import time
 
 from ..domain.merge_requests import DiffRefs, MergeRequest, Project
 from ..domain.reviews import ReviewResult, evaluate_review
@@ -13,7 +14,13 @@ from .ports import (
     ReviewEngine,
     ReviewFailure,
 )
-from .publication import Note, PublicationPlan, failure_note, plan_publication
+from .publication import (
+    Note,
+    PublicationPlan,
+    failure_note,
+    plan_publication,
+    started_note,
+)
 from .repositories import Job, ProjectMemoryRepository, ReviewPlanRepository
 
 # Log review outcomes and merge requests that no longer need a review.
@@ -41,6 +48,11 @@ def _review_scope(
         refs.head_sha,
     )
     return namespace, hashlib.sha256(json.dumps(version).encode()).hexdigest()
+
+
+def _started_marker(key: str) -> str:
+    """Build the marker for a review-started comment on one exact diff."""
+    return hashlib.sha256(f"started:{key}".encode()).hexdigest() + ":0"
 
 
 def report_review_failure(
@@ -135,6 +147,7 @@ class ReviewMergeRequest:
         if stored:
             plan = stored.plan
         else:
+            self._announce_started(job, refs, key)
             plan = self._plan(project, mr, refs, namespace)
             self.plans.save_review(key, plan)
 
@@ -157,10 +170,19 @@ class ReviewMergeRequest:
             plan.verdict,
         )
 
+    def _announce_started(self, job: Job, refs: DiffRefs, key: str) -> None:
+        """Post one start comment for this diff unless it was already announced."""
+        marker = _started_marker(key)
+        published = self.merge_requests.published_markers(job.project_id, job.iid)
+        if marker in published or f"{key}:0" in published:
+            return
+        self.merge_requests.publish(job.project_id, job.iid, started_note(refs), marker)
+
     def _plan(
         self, project: Project, mr: MergeRequest, refs: DiffRefs, namespace: str
     ) -> PublicationPlan:
         """Check out the code, review the patch, and prepare the notes."""
+        started_at = time.monotonic()
         with self.checkout.checkout(project, mr.iid, refs) as source:
             patch = source.patch()
             if any(file.patch for file in patch.files):
@@ -169,7 +191,10 @@ class ReviewMergeRequest:
             else:
                 result = ReviewResult("incomplete", "", [])
         return plan_publication(
-            evaluate_review(result, patch, refs), refs, self.auto_approve
+            evaluate_review(result, patch, refs),
+            refs,
+            self.auto_approve,
+            duration_seconds=time.monotonic() - started_at,
         )
 
     def _current(
