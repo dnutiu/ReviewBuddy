@@ -137,6 +137,10 @@ def test_webhook_mode_requires_the_webhook_token(make_settings, tmp_path):
         ("anthropic", "ANTHROPIC_API_KEY"),
         ("google", "GOOGLE_API_KEY"),
         ("deepseek", "DEEPSEEK_API_KEY"),
+        ("mistral", "MISTRAL_API_KEY"),
+        ("xai", "XAI_API_KEY"),
+        ("openrouter", "OPENROUTER_API_KEY"),
+        ("azure-openai", "AZURE_OPENAI_API_KEY"),
     ],
 )
 def test_app_requires_and_passes_only_the_selected_provider_key(
@@ -147,13 +151,8 @@ def test_app_requires_and_passes_only_the_selected_provider_key(
     monkeypatch,
 ):
     settings = make_settings(gitlab={"mode": "webhook"}, model={"provider": provider})
-    for name in (
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "GOOGLE_API_KEY",
-        "DEEPSEEK_API_KEY",
-    ):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com")
     monkeypatch.setenv("GITLAB_TOKEN", "test-pat")
     monkeypatch.setenv("GITLAB_WEBHOOK_TOKEN", "test-hook")
     with pytest.raises(ValueError, match=variable):
@@ -168,6 +167,28 @@ def test_app_requires_and_passes_only_the_selected_provider_key(
     task = worker.call_args.args[0]
     assert task.settings.model.provider == provider
     assert task.model_api_key.get_secret_value() == "selected-key"
+
+
+@pytest.mark.parametrize("provider", ["ollama", "aws-bedrock"])
+def test_app_runs_without_a_model_api_key(provider, make_settings, tmp_path, monkeypatch):
+    settings = make_settings(gitlab={"mode": "webhook"}, model={"provider": provider})
+    secrets = Secrets(gitlab_token="test-pat", gitlab_webhook_token="test-hook")
+    worker = Mock()
+    monkeypatch.setattr("reviewbuddy.bootstrap.work", worker)
+
+    with TestClient(create_app(settings, secrets, tmp_path)):
+        pass
+
+    assert worker.call_args.args[0].model_api_key is None
+
+
+def test_app_requires_azure_endpoint(make_settings, tmp_path, monkeypatch):
+    settings = make_settings(model={"provider": "azure-openai"})
+    secrets = Secrets(gitlab_token="test-pat", azure_openai_api_key="azure-key")
+    monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
+
+    with pytest.raises(ValueError, match="AZURE_OPENAI_ENDPOINT"):
+        create_app(settings, secrets, tmp_path)
 
 
 @pytest.mark.parametrize("mode", ["polling", "webhook"])

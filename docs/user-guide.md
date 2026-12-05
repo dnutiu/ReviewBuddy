@@ -29,8 +29,8 @@ GITLAB_TOKEN=your_gitlab_personal_access_token
 OPENAI_API_KEY=your_openai_api_key
 ```
 
-The example uses OpenAI. To use Anthropic, Google, or DeepSeek, update the
-`model` section in `configuration.yaml` and set the matching API key in `.env`.
+The example uses OpenAI. Select the corresponding `model` section in
+`configuration.yaml` and set its environment variables in `.env` for your provider.
 [Configuration examples for all providers](../README.md#choose-the-review-model)
 
 Compose reads `.env` from the repository root and passes the configured values

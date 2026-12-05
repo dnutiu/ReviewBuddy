@@ -47,11 +47,15 @@ MRs !2 and !3 contain intentional defects and passed GitLab CI.
 ### Choose the review model
 
 Replace the `model` section in `configuration.yaml` with one of the examples
-below. Set the matching API key in `.env` for Docker Compose or in the service
-environment for a local run. `timeout_seconds` defaults to 90.
+below. Set the provider's environment variables in `.env` for Docker Compose
+or in the service environment for a local run. `timeout_seconds` defaults to 90.
+Choose a model that supports function calling so ReviewBuddy can read files
+from the merge request.
 
-`reasoning_effort` is optional and accepts `low`, `medium`, or `high` when
-the selected model supports that level. Omitting it uses the provider's default.
+For OpenAI, Anthropic, Google, DeepSeek, xAI, OpenRouter, and Azure OpenAI,
+`reasoning_effort` can be `low`, `medium`, or `high` when the selected model
+supports that level. Omit it to use the provider's default. Ollama, Mistral,
+and AWS Bedrock use the selected model's reasoning defaults.
 
 #### OpenAI
 
@@ -101,6 +105,91 @@ model:
   provider: deepseek
   id: deepseek-flash
   reasoning_effort: high
+```
+
+#### Ollama
+
+Run `ollama pull gpt-oss:20b` on the machine running Ollama. A local Ollama
+server needs no API key and defaults to `http://localhost:11434`. With Docker
+Desktop and Ollama on the host, set `OLLAMA_HOST=http://host.docker.internal:11434`
+in `.env`. For other deployments, set `OLLAMA_HOST` to the server URL reachable
+from ReviewBuddy. [Ollama model reference](https://ollama.com/library/gpt-oss)
+
+```yaml
+model:
+  provider: ollama
+  id: gpt-oss:20b
+  timeout_seconds: 180
+```
+
+For large merge requests, configure enough context on the Ollama server for
+the patch, instructions, and tool results.
+[Ollama context length](https://docs.ollama.com/context-length)
+
+#### Mistral
+
+Set `MISTRAL_API_KEY` to use Mistral Large.
+[Agno Mistral setup](https://docs.agno.com/models/providers/native/mistral/overview)
+
+```yaml
+model:
+  provider: mistral
+  id: mistral-large-latest
+```
+
+#### xAI
+
+Set `XAI_API_KEY` to use Grok 4.5.
+[Agno xAI setup](https://docs.agno.com/models/providers/native/xai/overview)
+
+```yaml
+model:
+  provider: xai
+  id: grok-4.5
+```
+
+#### AWS Bedrock
+
+Set `AWS_DEFAULT_REGION` (for example, `us-east-1`) or use a region from your
+local AWS profile. ReviewBuddy also accepts `AWS_REGION` for an explicit
+region override. Boto3 uses its standard credential chain, including local
+AWS profiles and workload IAM roles. With Compose, you can pass
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in `.env`, plus
+`AWS_SESSION_TOKEN` for temporary credentials. The AWS identity needs
+`bedrock:InvokeModel` for the selected model or inference profile.
+[Boto3 credentials](https://docs.aws.amazon.com/boto3/latest/guide/credentials.html)
+[Amazon Nova Pro model and region IDs](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-nova-pro.html)
+
+```yaml
+model:
+  provider: aws-bedrock
+  id: amazon.nova-pro-v1:0
+```
+
+#### OpenRouter
+
+Set `OPENROUTER_API_KEY` and use the full model ID from the OpenRouter catalog.
+The selected route must support tool calling and structured outputs.
+[GPT-5 Mini on OpenRouter](https://openrouter.ai/openai/gpt-5-mini)
+
+```yaml
+model:
+  provider: openrouter
+  id: openai/gpt-5-mini
+  reasoning_effort: medium
+```
+
+#### Azure OpenAI
+
+Set `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_ENDPOINT` (for example,
+`https://your-resource.openai.azure.com`). Set `id` to your exact Azure
+deployment name. `AZURE_OPENAI_API_VERSION` defaults to `2024-10-21`.
+[Agno Azure OpenAI setup](https://docs.agno.com/models/providers/cloud/azure-openai/overview)
+
+```yaml
+model:
+  provider: azure-openai
+  id: my-gpt-4-1-mini-deployment
 ```
 
 #### Override the provider in Docker Compose
@@ -184,9 +273,10 @@ in webhook mode.
 
 Build and publish the image to your registry, then replace the image reference
 in `deploy/kubernetes.yaml`. In the deployment namespace, provide a Secret
-named `reviewbuddy-secrets` with `GITLAB_TOKEN` and the selected provider's API
-key. Include `GITLAB_WEBHOOK_TOKEN` for webhook mode. Create the ConfigMap from
-your edited YAML.
+named `reviewbuddy-secrets` with `GITLAB_TOKEN` and any credentials required
+by the selected provider. Include `GITLAB_WEBHOOK_TOKEN` for webhook mode.
+Set provider connection variables such as `AZURE_OPENAI_ENDPOINT` in the
+deployment environment. Create the ConfigMap from your edited YAML.
 
 ```sh
 kubectl create configmap reviewbuddy-config --from-file=config.yaml=configuration.yaml

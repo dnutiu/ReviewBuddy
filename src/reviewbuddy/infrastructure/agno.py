@@ -2,18 +2,28 @@
 
 import json
 from dataclasses import asdict
+from os import getenv
 from pathlib import Path
 from typing import Literal
 
+import boto3
 from agno.agent import Agent
 from agno.exceptions import ModelAuthenticationError, ModelProviderError
 from agno.models.anthropic import Claude
+from agno.models.aws import AwsBedrock
+from agno.models.azure import AzureOpenAI
 from agno.models.base import Model
 from agno.models.deepseek import DeepSeek
 from agno.models.google import Gemini
+from agno.models.mistral import MistralChat
+from agno.models.ollama import Ollama
 from agno.models.openai import OpenAIResponses
+from agno.models.openrouter import OpenRouter
+from agno.models.xai import xAI
 from agno.run.base import RunStatus
 from agno.skills import LocalSkills, Skills
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError
 from pydantic import BaseModel
 
 from ..application.ports import ReviewFailure, SourceRevision
@@ -50,7 +60,7 @@ class ReviewResponse(BaseModel):
     findings: list[FindingResponse]
 
 
-def build_model(config: ModelConfig, api_key: str) -> Model:
+def build_model(config: ModelConfig, api_key: str | None) -> Model:
     """Create the configured model with its provider's request options."""
     if config.provider == "anthropic":
         return Claude(
@@ -80,6 +90,70 @@ def build_model(config: ModelConfig, api_key: str) -> Model:
             max_retries=0,
             max_tokens=12000,
         )
+    if config.provider == "ollama":
+        return Ollama(
+            id=config.id,
+            api_key=None,
+            host=getenv("OLLAMA_HOST") or None,
+            timeout=config.timeout_seconds,
+            options={"num_predict": 12000},
+        )
+    if config.provider == "mistral":
+        return MistralChat(
+            id=config.id,
+            api_key=api_key,
+            timeout=config.timeout_seconds,
+            max_tokens=12000,
+        )
+    if config.provider == "xai":
+        return xAI(
+            id=config.id,
+            api_key=api_key,
+            reasoning_effort=config.reasoning_effort,
+            timeout=config.timeout_seconds,
+            max_retries=0,
+            max_completion_tokens=12000,
+        )
+    if config.provider == "aws-bedrock":
+        try:
+            client = boto3.client(
+                "bedrock-runtime",
+                region_name=getenv("AWS_REGION") or None,
+                config=Config(
+                    connect_timeout=config.timeout_seconds,
+                    read_timeout=config.timeout_seconds,
+                    retries={"total_max_attempts": 1},
+                ),
+            )
+        except BotoCoreError:
+            raise ReviewFailure(
+                "The AWS Bedrock client could not load its region or credentials."
+            ) from None
+        return AwsBedrock(id=config.id, client=client, max_tokens=4096)
+    if config.provider == "openrouter":
+        extra_body: dict[str, dict[str, bool | str]] = {
+            "provider": {"require_parameters": True}
+        }
+        if config.reasoning_effort:
+            extra_body["reasoning"] = {"effort": config.reasoning_effort}
+        return OpenRouter(
+            id=config.id,
+            api_key=api_key,
+            timeout=config.timeout_seconds,
+            max_retries=0,
+            max_tokens=12000,
+            extra_body=extra_body,
+        )
+    if config.provider == "azure-openai":
+        return AzureOpenAI(
+            id=config.id,
+            api_key=api_key,
+            azure_deployment=config.id,
+            api_version=getenv("AZURE_OPENAI_API_VERSION") or "2024-10-21",
+            reasoning_effort=config.reasoning_effort,
+            max_completion_tokens=12000,
+            client_params={"timeout": config.timeout_seconds, "max_retries": 0},
+        )
     return OpenAIResponses(
         id=config.id,
         api_key=api_key,
@@ -96,7 +170,7 @@ def build_model(config: ModelConfig, api_key: str) -> Model:
 class AgnoReviewEngine:
     """Give the review agent its instructions, tools, and source context."""
 
-    def __init__(self, settings: Settings, api_key: str):
+    def __init__(self, settings: Settings, api_key: str | None):
         """Store the settings and credentials used to build the review agent."""
         self.settings = settings
         self.api_key = api_key

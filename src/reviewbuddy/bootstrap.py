@@ -4,6 +4,7 @@ import asyncio
 import fcntl
 import hashlib
 import multiprocessing
+import os
 import threading
 from collections.abc import AsyncIterator
 from concurrent.futures import ProcessPoolExecutor
@@ -33,6 +34,12 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
             raise ValueError("GITLAB_WEBHOOK_TOKEN is required in webhook mode")
         webhook_token = secrets.gitlab_webhook_token.get_secret_value().encode()
     model_api_key = secrets.require_model_api_key(settings.model.provider)
+    if settings.model.provider == "azure-openai" and not os.getenv(
+        "AZURE_OPENAI_ENDPOINT", ""
+    ).strip():
+        raise ValueError(
+            "AZURE_OPENAI_ENDPOINT is required for model.provider=azure-openai"
+        )
 
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:

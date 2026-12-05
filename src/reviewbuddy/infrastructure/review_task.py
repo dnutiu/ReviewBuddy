@@ -32,7 +32,7 @@ class ReviewTask:
     plans: SqliteReviewRepository
     memory: SqliteProjectMemoryRepository
     gitlab_token: SecretStr
-    model_api_key: SecretStr
+    model_api_key: SecretStr | None
 
     def __call__(self, job: Job) -> str | None:
         """Run the job and return a safe explanation if it fails."""
@@ -93,7 +93,10 @@ class ReviewTask:
                     self.data_dir / "repositories", self.origin, url, token, config
                 ),
                 engine=AgnoReviewEngine(
-                    self.settings, self.model_api_key.get_secret_value()
+                    self.settings,
+                    self.model_api_key.get_secret_value()
+                    if self.model_api_key
+                    else None,
                 ),
                 plans=self.plans,
                 memory=self.memory,

@@ -21,7 +21,18 @@ from pydantic_settings import (
 )
 
 
-ModelProvider = Literal["openai", "anthropic", "google", "deepseek"]
+ModelProvider = Literal[
+    "openai",
+    "anthropic",
+    "google",
+    "deepseek",
+    "ollama",
+    "mistral",
+    "xai",
+    "aws-bedrock",
+    "openrouter",
+    "azure-openai",
+]
 
 
 class Options(BaseModel):
@@ -138,6 +149,10 @@ class Secrets(BaseSettings):
     anthropic_api_key: SecretStr | None = None
     google_api_key: SecretStr | None = None
     deepseek_api_key: SecretStr | None = None
+    mistral_api_key: SecretStr | None = None
+    xai_api_key: SecretStr | None = None
+    openrouter_api_key: SecretStr | None = None
+    azure_openai_api_key: SecretStr | None = None
 
     @field_validator(
         "gitlab_token",
@@ -146,6 +161,10 @@ class Secrets(BaseSettings):
         "anthropic_api_key",
         "google_api_key",
         "deepseek_api_key",
+        "mistral_api_key",
+        "xai_api_key",
+        "openrouter_api_key",
+        "azure_openai_api_key",
     )
     @classmethod
     def validate_secret(cls, value: SecretStr | None) -> SecretStr | None:
@@ -157,9 +176,11 @@ class Secrets(BaseSettings):
             raise ValueError("secret must be nonempty and contain no whitespace")
         return value
 
-    def require_model_api_key(self, provider: ModelProvider) -> SecretStr:
-        """Return the credential for the selected provider or report what's missing."""
-        name = f"{provider}_api_key"
+    def require_model_api_key(self, provider: ModelProvider) -> SecretStr | None:
+        """Require an API key only for providers that authenticate with one."""
+        if provider in {"ollama", "aws-bedrock"}:
+            return None
+        name = f"{provider.replace('-', '_')}_api_key"
         api_key = getattr(self, name)
         if api_key is None:
             raise ValueError(

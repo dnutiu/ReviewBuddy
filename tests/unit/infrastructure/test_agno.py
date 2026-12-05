@@ -8,9 +8,16 @@ from unittest.mock import Mock, patch
 import pytest
 from agno.exceptions import ModelAuthenticationError, ModelProviderError
 from agno.models.anthropic import Claude
+from agno.models.aws import AwsBedrock
+from agno.models.azure import AzureOpenAI
 from agno.models.google import Gemini
+from agno.models.mistral import MistralChat
+from agno.models.ollama import Ollama
 from agno.models.openai import OpenAIResponses
+from agno.models.openrouter import OpenRouter
+from agno.models.xai import xAI
 from agno.run.base import RunStatus
+from botocore.exceptions import NoRegionError
 
 from reviewbuddy.application.ports import ReviewFailure, SourceRevision
 from reviewbuddy.config import ModelConfig
@@ -35,6 +42,7 @@ from reviewbuddy.infrastructure.agno import (
         ("openai", "gpt-6-luna", OpenAIResponses, "reasoning_effort", "medium"),
         ("anthropic", "claude-opus-5-5", Claude, "output_config", {"effort": "medium"}),
         ("google", "gemini-4-neon", Gemini, "thinking_level", "medium"),
+        ("xai", "grok-4.5", xAI, "reasoning_effort", "medium"),
     ],
 )
 def test_model_factory_applies_provider_settings(
@@ -52,6 +60,112 @@ def test_model_factory_applies_provider_settings(
     assert model.timeout == 45
     assert getattr(model, effort_field) == effort
     assert model.supports_native_structured_outputs
+
+
+def test_ollama_uses_the_configured_host_without_a_key(monkeypatch):
+    monkeypatch.setenv("OLLAMA_HOST", "http://ollama:11434")
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    config = ModelConfig(provider="ollama", id="gpt-oss:20b", timeout_seconds=180)
+
+    model = build_model(config, None)
+
+    assert isinstance(model, Ollama)
+    assert model.id == "gpt-oss:20b"
+    assert model.host == "http://ollama:11434"
+    assert model.timeout == 180
+    assert model.api_key is None
+    assert model.supports_native_structured_outputs
+
+
+def test_mistral_configures_sdk_timeout_in_milliseconds():
+    config = ModelConfig(
+        provider="mistral", id="mistral-large-latest", timeout_seconds=45.5
+    )
+
+    model = build_model(config, "mistral-key")
+
+    assert isinstance(model, MistralChat)
+    assert model.id == "mistral-large-latest"
+    sdk_config = model.get_client().sdk_configuration
+    assert sdk_config.security.api_key == "mistral-key"
+    assert sdk_config.timeout_ms == 45500
+    assert model.supports_native_structured_outputs
+
+
+def test_bedrock_uses_the_sdk_credential_chain_and_sets_client_timeouts(monkeypatch):
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    client = Mock()
+    monkeypatch.setattr("reviewbuddy.infrastructure.agno.boto3.client", client)
+    config = ModelConfig(
+        provider="aws-bedrock", id="amazon.nova-pro-v1:0", timeout_seconds=45
+    )
+
+    model = build_model(config, None)
+
+    assert isinstance(model, AwsBedrock)
+    assert model.id == "amazon.nova-pro-v1:0"
+    assert not model.supports_native_structured_outputs
+    assert model.get_client() is client.return_value
+    args, kwargs = client.call_args
+    assert args == ("bedrock-runtime",)
+    assert set(kwargs) == {"region_name", "config"}
+    assert kwargs["region_name"] == "us-east-1"
+    assert kwargs["config"].connect_timeout == kwargs["config"].read_timeout == 45
+    assert kwargs["config"].retries == {"total_max_attempts": 1}
+
+
+def test_bedrock_reports_client_configuration_errors(monkeypatch):
+    client = Mock(side_effect=NoRegionError())
+    monkeypatch.setattr("reviewbuddy.infrastructure.agno.boto3.client", client)
+    config = ModelConfig(provider="aws-bedrock", id="amazon.nova-pro-v1:0")
+
+    with pytest.raises(
+        ReviewFailure, match="AWS Bedrock client could not load its region"
+    ):
+        build_model(config, None)
+
+
+def test_openrouter_requires_a_route_that_honors_request_parameters():
+    config = ModelConfig(
+        provider="openrouter",
+        id="openai/gpt-5-mini",
+        reasoning_effort="medium",
+        timeout_seconds=45,
+    )
+
+    model = build_model(config, "openrouter-key")
+
+    assert isinstance(model, OpenRouter)
+    assert model.id == "openai/gpt-5-mini"
+    assert model.api_key == "openrouter-key"
+    assert model.timeout == 45
+    assert model.get_request_params()["extra_body"] == {
+        "provider": {"require_parameters": True},
+        "reasoning": {"effort": "medium"},
+    }
+
+
+def test_azure_routes_to_the_named_deployment(monkeypatch):
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com")
+    monkeypatch.setenv("AZURE_OPENAI_API_VERSION", "2025-04-01-preview")
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "other-deployment")
+    config = ModelConfig(
+        provider="azure-openai", id="review-deployment", timeout_seconds=45
+    )
+
+    model = build_model(config, "azure-key")
+
+    assert isinstance(model, AzureOpenAI)
+    assert model.id == "review-deployment"
+    assert model.supports_native_structured_outputs
+    with model.get_client() as client:
+        assert str(client.base_url) == (
+            "https://example.openai.azure.com/openai/deployments/review-deployment/"
+        )
+        assert client.default_query["api-version"] == "2025-04-01-preview"
+        assert client.api_key == "azure-key"
+        assert client.timeout == 45
+        assert client.max_retries == 0
 
 
 @pytest.fixture
