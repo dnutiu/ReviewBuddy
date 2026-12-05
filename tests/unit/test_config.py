@@ -54,6 +54,54 @@ def test_repository_retention_can_be_overridden(compose_config, monkeypatch):
     assert Settings().review.repository_retention_days == 45
 
 
+def test_mcp_servers_are_loaded_from_yaml(compose_config, tmp_path, monkeypatch):
+    assert compose_config.mcp_servers == {}
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        """\
+model: {provider: openai, id: test}
+gitlab: {url: 'https://gitlab.example.test'}
+system_prompt: Review the patch.
+instructions: [Read changed code.]
+mcp_servers:
+  company:
+    transport: streamable-http
+    url: 'https://company.example.test/mcp?tools=all'
+    headers: {Authorization: 'Bearer ${COMPANY_TOKEN}'}
+    include_tools: [lookup]
+  search:
+    transport: stdio
+    command: search-server
+    args: ['--literal', ' value ']
+    env: {SEARCH_TOKEN: '${SEARCH_TOKEN}'}
+"""
+    )
+    monkeypatch.setenv("REVIEWBUDDY_CONFIG", str(path))
+
+    servers = Settings().mcp_servers
+
+    assert list(servers) == ["company", "search"]
+    assert servers["company"].url.endswith("?tools=all")
+    assert servers["company"].include_tools == ("lookup",)
+    assert servers["company"].timeout_seconds == 15
+    assert "COMPANY_TOKEN" not in repr(servers["company"])
+    assert servers["search"].args == ("--literal", " value ")
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        {"transport": "stdio", "url": "https://example.test/mcp"},
+        {"transport": "sse", "url": "https://user:pass@example.test/mcp"},
+        {"transport": "streamable-http", "url": "ftp://example.test/mcp"},
+        {"transport": "stdio", "command": "simple", "include_tools": []},
+    ],
+)
+def test_mcp_servers_reject_invalid_connection_settings(make_settings, server):
+    with pytest.raises(ValidationError):
+        make_settings(mcp_servers={"company": server})
+
+
 def test_explicit_setting_takes_precedence_over_environment(
     compose_config, monkeypatch
 ):

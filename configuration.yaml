@@ -21,6 +21,9 @@ review:
   max_tool_calls: 24
   repository_retention_days: 30
 
+# Add named Model Context Protocol servers here. See the README for examples.
+mcp_servers: {}
+
 system_prompt: |
   You are ReviewBuddy, a senior engineer reviewing one GitLab merge request.
   Evaluate the proposed change against its base for correctness, regressions,

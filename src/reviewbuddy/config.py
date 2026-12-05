@@ -2,7 +2,7 @@
 
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -11,6 +11,7 @@ from pydantic import (
     Field,
     PositiveInt,
     SecretStr,
+    StringConstraints,
     field_validator,
 )
 from pydantic_settings import (
@@ -94,6 +95,58 @@ class ReviewConfig(Options):
     repository_retention_days: PositiveInt = 30
 
 
+McpServerName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]*$")]
+
+
+class McpServerOptions(Options):
+    """Set the tool allowlist and request timeout for one MCP server."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    include_tools: tuple[str, ...] | None = Field(default=None, min_length=1)
+    timeout_seconds: float = Field(default=15, gt=0, le=300)
+
+
+class McpHttpServerConfig(McpServerOptions):
+    """Connect to a remote MCP endpoint with optional environment-backed headers."""
+
+    transport: Literal["streamable-http", "sse"]
+    url: str
+    headers: dict[str, SecretStr] = Field(default_factory=dict)
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        """Accept MCP endpoints without embedded credentials or fragments."""
+        url = urlsplit(value)
+        if (
+            url.scheme not in {"http", "https"}
+            or not url.hostname
+            or url.username is not None
+            or url.password is not None
+            or url.fragment
+            or any(char.isspace() for char in value)
+        ):
+            raise ValueError(
+                "use an HTTP(S) MCP endpoint without credentials or a fragment"
+            )
+        return value
+
+
+class McpStdioServerConfig(McpServerOptions):
+    """Start a local MCP executable with explicitly configured environment values."""
+
+    transport: Literal["stdio"]
+    command: str = Field(min_length=1)
+    args: tuple[Annotated[str, StringConstraints(strip_whitespace=False)], ...] = ()
+    env: dict[str, SecretStr] = Field(default_factory=dict)
+
+
+McpServerConfig = Annotated[
+    McpHttpServerConfig | McpStdioServerConfig, Field(discriminator="transport")
+]
+
+
 class Settings(BaseSettings):
     """Load review settings from YAML with support for environment overrides."""
 
@@ -108,6 +161,7 @@ class Settings(BaseSettings):
     model: ModelConfig
     gitlab: GitLabConfig
     review: ReviewConfig = Field(default_factory=ReviewConfig)
+    mcp_servers: dict[McpServerName, McpServerConfig] = Field(default_factory=dict)
     system_prompt: str = Field(min_length=1)
     instructions: list[str] = Field(min_length=1)
 

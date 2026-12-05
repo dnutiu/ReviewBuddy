@@ -40,14 +40,15 @@ def merge_request(project, refs):
 def make_settings(monkeypatch, tmp_path):
     monkeypatch.setenv("REVIEWBUDDY_CONFIG", str(tmp_path / "unused.yaml"))
     for name in tuple(os.environ):
-        if name.upper().startswith(("GITLAB__", "MODEL__", "REVIEW__")):
+        if name.upper().startswith(("GITLAB__", "MODEL__", "REVIEW__", "MCP_SERVERS")):
             monkeypatch.delenv(name)
 
-    def create(*, gitlab=None, model=None, review=None):
+    def create(*, gitlab=None, model=None, review=None, mcp_servers=None):
         return Settings(
             gitlab={"url": "https://gitlab.example.test", **(gitlab or {})},
             model={"provider": "openai", "id": "test", **(model or {})},
             review=review or {},
+            mcp_servers=mcp_servers or {},
             system_prompt="Review the patch.",
             instructions=["Read changed code."],
         )

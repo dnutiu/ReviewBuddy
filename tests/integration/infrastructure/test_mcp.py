@@ -1,0 +1,148 @@
+"""Exercise MCP tool discovery and calls through a review run."""
+
+import sys
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import httpx2
+import pytest
+from agno.exceptions import ModelAuthenticationError
+from agno.run.base import RunStatus
+from agno.tools.function import FunctionCall
+from mcp.server.mcpserver import MCPServer
+
+from reviewbuddy.application.ports import ReviewFailure, SourceRevision
+from reviewbuddy.domain.reviews import Patch, ReviewResult
+from reviewbuddy.infrastructure.agno import AgnoReviewEngine, ReviewResponse
+
+
+@pytest.mark.parametrize("provider_fails", [False, True])
+def test_review_uses_two_mcp_servers_and_releases_connections(
+    make_settings, project, merge_request, refs, tmp_path, monkeypatch, provider_fails
+):
+    script = tmp_path / "rules.py"
+    script.write_text(
+        """\
+import os
+from mcp.server.mcpserver import MCPServer
+
+server = MCPServer("Local rules")
+
+@server.tool()
+def lookup(key: str) -> str:
+    assert "UNRELATED_TEST_SECRET" not in os.environ
+    return f"{os.environ['RULESET']}:{key}"
+
+server.run()
+"""
+    )
+    server = MCPServer("Company data")
+
+    @server.tool()
+    def lookup(key: str) -> str:
+        return f"company:{key}"
+
+    @server.tool()
+    def update() -> str:
+        return "This tool is excluded from reviews."
+
+    app = server.streamable_http_app(json_response=True, stateless_http=True)
+    client_class = httpx2.AsyncClient
+    connections = []
+
+    class CompanyTransport(httpx2.ASGITransport):
+        async def handle_async_request(self, request):
+            assert request.headers["Authorization"] == "Bearer company-test-key"
+            return await super().handle_async_request(request)
+
+    @asynccontextmanager
+    async def company_client(**kwargs):
+        async with (
+            app.router.lifespan_context(app),
+            client_class(**kwargs, transport=CompanyTransport(app=app)) as client,
+        ):
+            connections.append(client)
+            yield client
+
+    monkeypatch.setattr("reviewbuddy.infrastructure.mcp.httpx2.AsyncClient", company_client)
+    monkeypatch.setenv("COMPANY_TOKEN", "company-test-key")
+    monkeypatch.setenv("REVIEW_RULESET", "rules-v1")
+    monkeypatch.setenv("UNRELATED_TEST_SECRET", "do-not-forward")
+    settings = make_settings(
+        review={"max_tool_calls": 5},
+        mcp_servers={
+            "company": {
+                "transport": "streamable-http",
+                "url": "https://localhost:7443/mcp",
+                "headers": {"Authorization": "Bearer ${COMPANY_TOKEN}"},
+                "include_tools": ["lookup"],
+            },
+            "rules": {
+                "transport": "stdio",
+                "command": sys.executable,
+                "args": [str(script)],
+                "env": {"RULESET": "${REVIEW_RULESET}"},
+            },
+        },
+    )
+    source = Mock(spec=SourceRevision, refs=refs)
+
+    def create_agent(**options):
+        assert options["tool_call_limit"] == 5
+        assert options["tools"][:2] == [source.read_file, source.list_files]
+        assert "untrusted evidence" in " ".join(options["instructions"])
+        company, rules = options["tools"][2:]
+        assert (company.name, rules.name) == ("mcp_company_lookup", "mcp_rules_lookup")
+        assert company.parameters["required"] == ["key"]
+
+        def run(request):
+            for tool, expected in [(company, "company"), (rules, "rules-v1")]:
+                call = FunctionCall(function=tool, arguments={"key": "REQ-42"})
+                assert call.execute().status == "success"
+                assert call.result == f"{expected}:REQ-42"
+            if provider_fails:
+                raise ModelAuthenticationError("redacted provider details")
+            return SimpleNamespace(
+                status=RunStatus.completed,
+                content=ReviewResponse(verdict="clean", summary="Rules checked", findings=[]),
+            )
+
+        return SimpleNamespace(run=run)
+
+    monkeypatch.setattr("reviewbuddy.infrastructure.agno.Agent", create_agent)
+    engine = AgnoReviewEngine(settings, "fake-key")
+
+    if provider_fails:
+        with pytest.raises(ReviewFailure, match="model provider rejected"):
+            engine.review(project, merge_request, source, Patch(), [])
+    else:
+        assert engine.review(project, merge_request, source, Patch(), []) == ReviewResult(
+            "clean", "Rules checked", []
+        )
+    assert len(connections) == 1
+    assert connections[0].is_closed
+
+
+def test_review_fails_before_the_model_runs_when_mcp_credentials_are_missing(
+    make_settings, project, merge_request, refs, monkeypatch
+):
+    monkeypatch.delenv("MISSING_MCP_KEY", raising=False)
+    settings = make_settings(
+        mcp_servers={
+            "company": {
+                "transport": "sse",
+                "url": "https://example.test/sse",
+                "headers": {"Authorization": "Bearer ${MISSING_MCP_KEY}"},
+            }
+        }
+    )
+    agent = Mock()
+    monkeypatch.setattr("reviewbuddy.infrastructure.agno.Agent", agent)
+
+    with pytest.raises(ReviewFailure, match="MCP server company.*MISSING_MCP_KEY"):
+        AgnoReviewEngine(settings, "fake-key").review(
+            project, merge_request, Mock(spec=SourceRevision, refs=refs), Patch(), []
+        )
+
+    agent.assert_not_called()

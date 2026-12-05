@@ -17,6 +17,8 @@ replacement that developers can apply from the thread with **Apply suggestion**.
 
 ## Demo merge requests
 
+![ReviewBuddy's GitLab review showing an inline finding, a suggested fix, and a review summary](docs/assets/demo.png)
+
 - A clean review of the severity breakdown in GitLab review summaries.
   [MR !1](https://gitlab.nuculabs.dev/dnutiu/reviewbuddy/-/merge_requests/1)
 - One high-severity inline finding for a change that drops earlier findings on
@@ -206,6 +208,70 @@ DEEPSEEK_API_KEY=your_deepseek_api_key
 Compose also accepts the legacy `OPENAI_MODEL` variable as a fallback
 for `MODEL__ID`. Remove that variable from `.env` when switching providers
 through YAML.
+
+### Connect MCP servers
+
+Add a top-level `mcp_servers` mapping to `configuration.yaml` and restart
+ReviewBuddy. Each named server gives the review agent additional tools, such as
+looking up Jira acceptance criteria, checking public API documentation, or
+querying an internal service for business rules. Use lowercase letters, digits,
+and hyphens for server names, starting with a letter. An empty mapping disables MCP.
+
+```yaml
+mcp_servers:
+  atlassian:
+    transport: streamable-http
+    url: https://mcp.atlassian.com/v2/mcp
+    headers:
+      Authorization: 'Bearer ${ATLASSIAN_MCP_API_KEY}'
+    include_tools:
+      - getAccessibleAtlassianResources
+      - getJiraIssue
+
+  web-search:
+    transport: stdio
+    command: npx
+    args: ['-y', '@brave/brave-search-mcp-server', '--transport', 'stdio']
+    env:
+      BRAVE_API_KEY: '${BRAVE_API_KEY}'
+    include_tools: [brave_web_search]
+    timeout_seconds: 30
+
+  business-rules:
+    transport: streamable-http
+    url: https://rules.example.com/mcp
+    headers:
+      Authorization: 'Bearer ${BUSINESS_MCP_TOKEN}'
+    include_tools: [get_business_rule, validate_business_rule]
+```
+
+- The Atlassian example uses a service account API key. Enable API token
+  authentication in Atlassian Administration and grant Jira read access,
+  including the scopes required by Atlassian. The service can also use an
+  access token obtained externally and supplied in the `Authorization` header.
+  [Atlassian service account authentication](https://support.atlassian.com/atlassian-ai-gateway/docs/authenticate-with-a-service-account/)
+- The Brave example requires Node.js and `npx` where ReviewBuddy runs. The
+  default ReviewBuddy image has no Node.js runtime. In Docker, you can run Brave
+  as a separate HTTP MCP service and configure its URL with `streamable-http`.
+  [Brave Search MCP server](https://github.com/brave/brave-search-mcp-server)
+- Replace the business rules URL and tool names with those advertised by your
+  service. For a legacy SSE server, use `transport: sse` and its SSE endpoint URL.
+
+`headers` and stdio `env` values expand `${VARIABLE}` from the ReviewBuddy
+process environment. For Compose, declare each referenced variable under the
+`reviewbuddy` service's `environment` in an override file, for example
+`ATLASSIAN_MCP_API_KEY: ${ATLASSIAN_MCP_API_KEY}`, and keep the value in `.env`.
+For Kubernetes, inject the variables from a Secret. Keep credentials out of the
+YAML. Choose service accounts with read-only permissions and list the tools you
+want the reviewer to use. Omitting `include_tools` exposes every tool the server
+advertises. MCP servers receive the arguments the agent sends, and tool results
+can reach the model provider and appear in review findings.
+
+ReviewBuddy uses the configured servers for every reviewed project and closes
+the connections after each review. MCP calls share `review.max_tool_calls` with
+repository tools. The per-server `timeout_seconds` defaults to 15 and applies to
+setup and to each tool call. If setup fails or an allowlisted tool is missing,
+the review job follows its normal retry flow.
 
 ### Webhook mode
 
