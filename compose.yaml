@@ -6,6 +6,7 @@ services:
     stop_grace_period: 60s
     environment:
       REVIEWBUDDY_CONFIG: /etc/reviewbuddy/config.yaml
+      REVIEWBUDDY_SKILLS_DIR: /etc/reviewbuddy/skills
       GITLAB__URL: ${GITLAB_URL:-}
       MODEL__PROVIDER: ${MODEL__PROVIDER:-}
       MODEL__ID: ${MODEL__ID:-${OPENAI_MODEL:-}}
@@ -31,6 +32,12 @@ services:
       - type: bind
         source: ${REVIEWBUDDY_CONFIG_FILE:-./configuration.yaml}
         target: /etc/reviewbuddy/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${REVIEWBUDDY_SKILLS_DIR:-./skills/custom}
+        target: /etc/reviewbuddy/skills
         read_only: true
         bind:
           create_host_path: false

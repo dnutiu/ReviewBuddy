@@ -170,7 +170,9 @@ def test_app_requires_and_passes_only_the_selected_provider_key(
 
 
 @pytest.mark.parametrize("provider", ["ollama", "aws-bedrock"])
-def test_app_runs_without_a_model_api_key(provider, make_settings, tmp_path, monkeypatch):
+def test_app_runs_without_a_model_api_key(
+    provider, make_settings, tmp_path, monkeypatch
+):
     settings = make_settings(gitlab={"mode": "webhook"}, model={"provider": provider})
     secrets = Secrets(gitlab_token="test-pat", gitlab_webhook_token="test-hook")
     worker = Mock()

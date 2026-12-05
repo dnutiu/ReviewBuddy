@@ -4,12 +4,13 @@
 
 ReviewBuddy is a Python 3.15 service. Under `src/reviewbuddy/`, `domain/` holds review rules and revision models, `application/` runs the workflow through interfaces, and `infrastructure/` implements Git, GitLab, SQLite, and Agno adapters. `interfaces/` serves HTTP endpoints and `bootstrap.py` wires the service together. Keep dependencies pointing toward the domain.
 
-Tests live in `tests/`. Review prompts and skills live in `configuration.yaml` and `src/reviewbuddy/skills/`. The Docker quickstart is in `docs/`, and Kubernetes manifests are in `deploy/`.
+Tests live in `tests/`. Review prompts live in `configuration.yaml`, and built-in skills live in `skills/reviewbuddy-skills/`. Put deployment-specific skills in `skills/custom/` or set `REVIEWBUDDY_SKILLS_DIR` to another directory. Compose mounts the custom directory read-only. The Docker quickstart is in `docs/`, and Kubernetes manifests are in `deploy/`.
 
 ## Build, Test, and Development Commands
 
 - `uv sync --locked` installs the locked dependencies.
 - `uv run --locked pytest` runs the test suite.
+- `uv tool run ruff@0.17.6 format src tests` formats Python files with the same Ruff version as CI.
 - `REVIEWBUDDY_CONFIG=configuration.yaml uv run --locked reviewbuddy` starts the service locally. Export the required credentials first.
 - `docker compose up --build` builds and runs the default polling deployment using `.env`. Follow `docs/user-guide.md` for a test run.
 - `uv build` creates the source distribution and wheel.

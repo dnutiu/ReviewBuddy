@@ -19,6 +19,7 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev --no-install-project --no-cache
 COPY README.md ./
 COPY src/ src/
+COPY skills/reviewbuddy-skills/ skills/reviewbuddy-skills/
 RUN uv sync --locked --no-dev --no-editable --no-cache
 
 USER 10001:10001

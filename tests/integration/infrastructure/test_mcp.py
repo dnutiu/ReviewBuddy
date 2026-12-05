@@ -65,7 +65,9 @@ server.run()
             connections.append(client)
             yield client
 
-    monkeypatch.setattr("reviewbuddy.infrastructure.mcp.httpx2.AsyncClient", company_client)
+    monkeypatch.setattr(
+        "reviewbuddy.infrastructure.mcp.httpx2.AsyncClient", company_client
+    )
     monkeypatch.setenv("COMPANY_TOKEN", "company-test-key")
     monkeypatch.setenv("REVIEW_RULESET", "rules-v1")
     monkeypatch.setenv("UNRELATED_TEST_SECRET", "do-not-forward")
@@ -105,7 +107,9 @@ server.run()
                 raise ModelAuthenticationError("redacted provider details")
             return SimpleNamespace(
                 status=RunStatus.completed,
-                content=ReviewResponse(verdict="clean", summary="Rules checked", findings=[]),
+                content=ReviewResponse(
+                    verdict="clean", summary="Rules checked", findings=[]
+                ),
             )
 
         return SimpleNamespace(run=run)
@@ -117,9 +121,9 @@ server.run()
         with pytest.raises(ReviewFailure, match="model provider rejected"):
             engine.review(project, merge_request, source, Patch(), [])
     else:
-        assert engine.review(project, merge_request, source, Patch(), []) == ReviewResult(
-            "clean", "Rules checked", []
-        )
+        assert engine.review(
+            project, merge_request, source, Patch(), []
+        ) == ReviewResult("clean", "Rules checked", [])
     assert len(connections) == 1
     assert connections[0].is_closed
 

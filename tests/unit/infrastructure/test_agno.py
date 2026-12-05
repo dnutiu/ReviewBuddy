@@ -181,6 +181,43 @@ def source(refs):
     return source
 
 
+def test_engine_loads_mounted_skills_alongside_builtins(
+    agent, make_settings, source, tmp_path, monkeypatch
+):
+    skill_dir = tmp_path / "review-api-conventions"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: review-api-conventions\n"
+        "description: Check the team's API conventions.\n---\n\n"
+        "Check pagination on new list endpoints.\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("REVIEWBUDDY_SKILLS_DIR", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    AgnoReviewEngine(make_settings(), "fake-key")._build_agent(source)
+
+    skills = agent.call_args.kwargs["skills"]
+    assert set(skills.get_skill_names()) == {
+        "review-api-conventions",
+        "review-compatibility",
+        "review-correctness",
+        "review-security",
+    }
+    assert skills.get_skill("review-api-conventions").instructions == (
+        "Check pagination on new list endpoints."
+    )
+
+
+def test_engine_reports_a_missing_custom_skills_directory(
+    make_settings, source, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("REVIEWBUDDY_SKILLS_DIR", str(tmp_path / "missing"))
+
+    with pytest.raises(ReviewFailure, match="REVIEWBUDDY_SKILLS_DIR"):
+        AgnoReviewEngine(make_settings(), "fake-key")._build_agent(source)
+
+
 def test_engine_sends_bounded_review_context_and_converts_structured_findings(
     agent,
     make_settings,

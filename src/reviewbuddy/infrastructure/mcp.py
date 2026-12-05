@@ -67,7 +67,9 @@ async def _connect(stack: AsyncExitStack, config: McpServerConfig) -> Client:
     )
 
 
-async def _discover(client: Client, include_tools: tuple[str, ...] | None) -> list[Tool]:
+async def _discover(
+    client: Client, include_tools: tuple[str, ...] | None
+) -> list[Tool]:
     page = await client.list_tools()
     tools = list(page.tools)
     while page.next_cursor is not None:
@@ -161,4 +163,6 @@ async def open_mcp_tools(
         try:
             await stack.aclose()
         except Exception as error:
-            logger.warning("Could not close the MCP connections (%s)", type(error).__name__)
+            logger.warning(
+                "Could not close the MCP connections (%s)", type(error).__name__
+            )

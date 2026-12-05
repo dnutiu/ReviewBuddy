@@ -5,6 +5,10 @@
 !README.md
 !src/
 !src/**
+!skills/
+!skills/reviewbuddy-skills/
+!skills/reviewbuddy-skills/**
+skills/custom/
 **/__pycache__/
 **/*.py[cod]
 # Compose reads local environment files before the build.

@@ -273,6 +273,37 @@ repository tools. The per-server `timeout_seconds` defaults to 15 and applies to
 setup and to each tool call. If setup fails or an allowlisted tool is missing,
 the review job follows its normal retry flow.
 
+### Add custom review skills
+
+ReviewBuddy ships the skills in `skills/reviewbuddy-skills/`. Put each custom
+skill in its own folder under `skills/custom/`. For example, create
+`skills/custom/review-api-conventions/SKILL.md` with these contents.
+
+```markdown
+---
+name: review-api-conventions
+description: Check API changes against the team's response conventions.
+---
+
+Check that new list endpoints follow the pagination convention used by adjacent
+endpoints.
+```
+
+The `name` must match the folder name. ReviewBuddy loads skills for each review.
+Use a unique name to add a skill, or reuse a built-in name to override that skill.
+Mount skills from sources you trust, since Agno can execute scripts bundled
+with a skill.
+
+Compose mounts `./skills/custom` read-only. Set
+`REVIEWBUDDY_SKILLS_DIR=./my-review-skills` in `.env` to mount another existing
+host directory, then run `docker compose up -d` to apply the mount. You can edit
+files in the mounted directory without rebuilding the image.
+
+For plain Docker or Kubernetes, mount the directory read-only at
+`/etc/reviewbuddy/skills` and set `REVIEWBUDDY_SKILLS_DIR` to that path in the
+container environment. For local runs, set the variable to a local directory
+to override the default `skills/custom/` lookup.
+
 ### Webhook mode
 
 Set `gitlab.mode: webhook` and make the server reachable from GitLab over HTTPS.

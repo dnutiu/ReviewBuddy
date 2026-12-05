@@ -5,6 +5,7 @@ import json
 from dataclasses import asdict
 from os import getenv
 from pathlib import Path
+from sysconfig import get_path
 from typing import Literal
 
 import boto3
@@ -171,6 +172,23 @@ def build_model(config: ModelConfig, api_key: str | None) -> Model:
     )
 
 
+def _load_review_skills() -> Skills:
+    """Load built-in skills and the operator's custom skills for this review."""
+    source_skills = Path(__file__).resolve().parents[3] / "skills"
+    builtin_skills = source_skills / "reviewbuddy-skills"
+    if not builtin_skills.is_dir():
+        builtin_skills = Path(get_path("data")) / "reviewbuddy-skills"
+    loaders = [LocalSkills(str(builtin_skills))]
+
+    custom_dir = getenv("REVIEWBUDDY_SKILLS_DIR")
+    custom_skills = Path(custom_dir) if custom_dir else source_skills / "custom"
+    if custom_skills.is_dir():
+        loaders.append(LocalSkills(str(custom_skills)))
+    elif custom_dir:
+        raise ReviewFailure("REVIEWBUDDY_SKILLS_DIR must point to a directory.")
+    return Skills(loaders=loaders)
+
+
 class AgnoReviewEngine:
     """Give the review agent its instructions, tools, and source context."""
 
@@ -209,11 +227,7 @@ class AgnoReviewEngine:
                 "diff prefixes. Use null if no concrete replacement fits. Always "
                 "explain the fix in remediation.",
             ],
-            skills=Skills(
-                loaders=[
-                    LocalSkills(str(Path(__file__).resolve().parents[1] / "skills"))
-                ]
-            ),
+            skills=_load_review_skills(),
             tools=[source.read_file, source.list_files, *mcp_tools],
             tool_call_limit=settings.review.max_tool_calls,
             output_schema=ReviewResponse,
