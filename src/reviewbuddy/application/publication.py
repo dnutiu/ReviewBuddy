@@ -23,6 +23,7 @@ SEVERITY_EMOJI: dict[Severity, str] = {
     "low": "💡",
 }
 
+REVIEW_SUMMARY_PREFIX = "**📝 ReviewBuddy · "
 _FINDING_HEADING = re.compile(
     r"^\*\*[^*]*\[(?:CRITICAL|HIGH|MEDIUM|LOW)\]\*\*\s+(.+)$", re.IGNORECASE
 )
@@ -197,7 +198,7 @@ def _format_summary(
             else f"{finding_count} actionable finding{'s' if finding_count != 1 else ''}"
         )
         intro = f"Thanks for the update! I reviewed commit {commit}."
-    summary = f"**📝 ReviewBuddy · {heading}**\n\n{intro}"
+    summary = f"{REVIEW_SUMMARY_PREFIX}{heading}**\n\n{intro}"
     if severity_counts:
         breakdown = ", ".join(
             f"{emoji} {severity_counts[severity]} {severity}"

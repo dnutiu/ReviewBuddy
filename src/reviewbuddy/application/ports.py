@@ -58,6 +58,10 @@ class MergeRequestGateway(Protocol):
         """Post a marked review note to a merge request."""
         ...
 
+    def prune_review_summaries(self, project_id: int, iid: int, marker: str) -> None:
+        """Keep the newest final summary once the marked summary is visible."""
+        ...
+
     def approve(self, project_id: int, iid: int, head: str) -> bool:
         """Request approval for a specific commit and report whether it succeeded."""
         ...

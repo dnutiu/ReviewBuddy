@@ -86,8 +86,7 @@ def report_review_failure(
 ) -> None:
     """Post one failure comment if the revision still needs a review.
 
-    Check whether the revision is current, already reviewed, or already has
-    a failure comment before posting.
+    Check whether the revision is current or already has a summary or failure comment.
     """
     marker = (
         hashlib.sha256(
@@ -99,12 +98,15 @@ def report_review_failure(
         mr = merge_requests.merge_request(job.project_id, job.iid)
         if not mr.reviewable or mr.sha != job.head:
             return
+        summary_marker = None
         if mr.diff_refs:
             project = merge_requests.project(job.project_id)
             _, key = _review_scope(origin, project, mr, mr.diff_refs)
             if (stored := plans.review(key)) and stored.completed:
                 return
-        if marker in merge_requests.published_markers(job.project_id, job.iid):
+            summary_marker = f"{key}:0"
+        published = merge_requests.published_markers(job.project_id, job.iid)
+        if marker in published or summary_marker in published:
             return
         current = merge_requests.merge_request(job.project_id, job.iid)
         if current.reviewable and current.sha == job.head:
@@ -490,11 +492,11 @@ class ReviewMergeRequest:
         *,
         current_fingerprints: set[tuple[str, str]] | None = None,
     ) -> bool:
-        """Post missing notes, resolve fixed threads, and optionally approve the revision.
+        """Publish the review and remove superseded summaries.
 
-        Check the revision again before each write. Use existing note markers
-        to pick up where an earlier attempt left off, and skip findings that
-        already have an open ReviewBuddy thread on the merge request.
+        Check the revision before publishing or approving. Use existing note
+        markers to resume interrupted publication and skip findings with an
+        open ReviewBuddy thread on the merge request.
         """
         published = self.merge_requests.published_markers(job.project_id, job.iid)
         open_fingerprints = (
@@ -521,25 +523,26 @@ class ReviewMergeRequest:
             return False
 
         marker = f"{key}:0"
-        if marker in published:
-            return True
-
-        current = self._current(job, refs, target_branch)
-        if not current:
-            return False
-        summary = plan.summary
-        if plan.approve and self.auto_approve:
-            if current.approval_pending:
-                raise DiffPending("GitLab is still preparing the revision for approval")
-            approved = self.merge_requests.approve(
-                job.project_id, job.iid, refs.head_sha
-            )
-            if not self._current(job, refs, target_branch):
+        if marker not in published:
+            current = self._current(job, refs, target_branch)
+            if not current:
                 return False
-            summary += (
-                "\n\n✅ I approved this revision."
-                if approved
-                else "\n\nGitLab declined the approval. Please check the approval rules."
-            )
-        self.merge_requests.publish(job.project_id, job.iid, Note(summary), marker)
+            summary = plan.summary
+            if plan.approve and self.auto_approve:
+                if current.approval_pending:
+                    raise DiffPending(
+                        "GitLab is still preparing the revision for approval"
+                    )
+                approved = self.merge_requests.approve(
+                    job.project_id, job.iid, refs.head_sha
+                )
+                if not self._current(job, refs, target_branch):
+                    return False
+                summary += (
+                    "\n\n✅ I approved this revision."
+                    if approved
+                    else "\n\nGitLab declined the approval. Please check the approval rules."
+                )
+            self.merge_requests.publish(job.project_id, job.iid, Note(summary), marker)
+        self.merge_requests.prune_review_summaries(job.project_id, job.iid, marker)
         return True

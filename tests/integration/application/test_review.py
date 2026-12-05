@@ -118,6 +118,12 @@ def test_clean_review_approves_the_reviewed_sha(
     assert "Thanks for the update!" in summary
     assert "**Duration** " in summary
     assert expected in summary
+    assert gateway.mock_calls[-2:] == [
+        call.publish(*gateway.publish.call_args.args),
+        call.prune_review_summaries(
+            job.project_id, job.iid, gateway.publish.call_args.args[3]
+        ),
+    ]
 
 
 def test_incomplete_diff_never_approves(reviewer, gateway, source, job):
@@ -215,6 +221,7 @@ def test_resume_after_inline_thread_was_accepted(reviewer, gateway, refs, job):
     gateway.publish.side_effect = [None, TimeoutError]
     with pytest.raises(TimeoutError):
         reviewer.run(job)
+    gateway.prune_review_summaries.assert_not_called()
 
     _, _, note, marker = gateway.publish.call_args_list[1].args
     assert note.position == DiffPosition(refs, "old.conf", "new.conf", "old", 5)
@@ -227,6 +234,29 @@ def test_resume_after_inline_thread_was_accepted(reviewer, gateway, refs, job):
     gateway.publish.assert_called_once()
     assert "1 actionable finding" in gateway.publish.call_args.args[2].body
     gateway.approve.assert_not_called()
+
+
+def test_summary_cleanup_retries_without_reposting_the_review(reviewer, gateway, job):
+    gateway.prune_review_summaries.side_effect = [TimeoutError, None]
+    with pytest.raises(TimeoutError):
+        reviewer.run(job)
+
+    _, _, note, marker = gateway.publish.call_args.args
+    assert note.body.startswith("**📝 ReviewBuddy · ")
+    gateway.published_markers.return_value = {marker}
+    gateway.publish.reset_mock()
+
+    report_review_failure(gateway, reviewer.plans, reviewer.origin, job, "Timed out.")
+    reviewer.run(replace(job, attempts=2))
+    reviewer.run(job)
+
+    gateway.publish.assert_not_called()
+    gateway.approve.assert_called_once()
+    reviewer.engine.review.assert_called_once()
+    assert gateway.prune_review_summaries.call_args_list == [
+        call(job.project_id, job.iid, marker),
+        call(job.project_id, job.iid, marker),
+    ]
 
 
 @pytest.fixture

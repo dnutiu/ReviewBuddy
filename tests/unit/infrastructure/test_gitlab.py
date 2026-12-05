@@ -258,6 +258,68 @@ def test_inline_publication_does_not_fall_back_on_server_failure(gitlab_gateway,
     assert len(requests) == 1
 
 
+@pytest.mark.parametrize("replacement", ["a", "b", "f"])
+def test_prune_review_summaries_keeps_the_newest_bot_summary(
+    gitlab_gateway, replacement
+):
+    path = "/api/v4/projects/42/merge_requests/3/notes"
+    newest = "**📝 ReviewBuddy · No actionable findings**"
+    older = "**📝 ReviewBuddy · 1 actionable finding**"
+
+    def note(note_id, heading, key, *, author=10, index=0, **fields):
+        return {
+            "id": note_id,
+            "author": {"id": author},
+            "body": f"{heading}\n\n<!-- reviewbuddy:{key * 64}:{index} -->",
+            **fields,
+        }
+
+    pages = {
+        "1": [
+            note(20, newest, "a", author=11),
+            note(19, newest, "a"),
+            note(18, "**👀 ReviewBuddy · Review started**", "c"),
+            note(17, older, "b"),
+        ],
+        "2": [
+            note(19, newest, "a"),  # Offset pagination can repeat a note.
+            note(16, "**⚠️ ReviewBuddy · Review failed**", "d"),
+            note(15, "**📝 ReviewBuddy · Review incomplete**", "e"),
+            note(14, older, "b", type="DiscussionNote"),
+            note(13, older, "b", system=True),
+            note(12, "**💡 [LOW]** A finding", "b", index=1),
+            note(11, older, "b", index=1),
+            {"id": 10, "author": {"id": 10}, "body": older},
+        ],
+    }
+    visited = []
+    deleted = []
+
+    def respond(request):
+        if request.url.path == "/api/v4/user":
+            return httpx.Response(200, json={"id": 10})
+        if request.method == "GET":
+            assert request.url.path == path
+            assert request.url.params["sort"] == "desc"
+            assert request.url.params["order_by"] == "created_at"
+            page = request.url.params["page"]
+            visited.append(page)
+            headers = {"X-Next-Page": "2"} if page == "1" else {}
+            return httpx.Response(200, json=pages[page], headers=headers)
+
+        assert request.method == "DELETE"
+        assert visited == ["1", "2"]
+        assert request.url.path.startswith(f"{path}/")
+        note_id = int(request.url.path.rsplit("/", 1)[1])
+        deleted.append(note_id)
+        return httpx.Response(404 if note_id == 17 else 204)
+
+    gitlab_gateway(respond).prune_review_summaries(42, 3, f"{replacement * 64}:0")
+
+    assert visited == ["1", "2"]
+    assert deleted == ([] if replacement == "f" else [17, 15])
+
+
 @pytest.mark.parametrize(("status", "approved"), [(201, True), (409, False)])
 def test_approval_submits_the_exact_reviewed_commit(
     gitlab_gateway, refs, status, approved

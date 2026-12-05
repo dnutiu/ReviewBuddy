@@ -10,7 +10,7 @@ import httpx
 from pydantic import BaseModel, PositiveInt, StringConstraints, field_validator
 
 from ..application.ports import MergeRequestUnavailable, RemoteRequestError
-from ..application.publication import Note, OpenReviewNote
+from ..application.publication import REVIEW_SUMMARY_PREFIX, Note, OpenReviewNote
 from ..domain.merge_requests import COMMIT_SHA_PATTERN, DiffRefs, MergeRequest, Project
 from .diff_position import encode_position
 
@@ -307,6 +307,34 @@ class GitLabGateway:
             # A large or renamed diff can have no matching GitLab line even when it exists locally.
             body += "\n\nGitLab could not attach this finding to the diff."
         self._check_status(self.client.post(f"{path}/notes", json={"body": body}))
+
+    def prune_review_summaries(self, project_id: int, iid: int, marker: str) -> None:
+        """Delete older standalone summaries written by the service account."""
+        if self.user_id is None:
+            self.user_id = int(self._get("user")["id"])
+        path = f"{self._mr_path(project_id, iid)}/notes"
+        summaries: dict[int, str] = {}
+        for note in self._pages(path, sort="desc", order_by="created_at"):
+            if (
+                note["author"]["id"] != self.user_id
+                or note.get("system")
+                or note.get("type") is not None
+            ):
+                continue
+            body = note["body"]
+            if not body.startswith(REVIEW_SUMMARY_PREFIX):
+                continue
+            match = MARKER.fullmatch(body.rpartition("\n")[2])
+            if match and match[1].endswith(":0"):
+                summaries[int(note["id"])] = match[1]
+
+        # Wait until the replacement is visible and finish paging before deleting.
+        if marker not in summaries.values():
+            return
+        for note_id in list(summaries)[1:]:
+            response = self.client.delete(f"{path}/{note_id}")
+            if response.status_code != 404:
+                self._check_status(response)
 
     def approve(self, project_id: int, iid: int, head: str) -> bool:
         """Request approval for the reviewed commit and report whether it was accepted."""
