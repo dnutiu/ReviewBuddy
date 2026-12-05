@@ -19,7 +19,8 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import Lifespan
 
-from ..application.repositories import ReviewJobRepository
+from ..application.repositories import CompatibilityRepository, ReviewJobRepository
+from ..domain.compatibility import linked_merge_requests
 from ..domain.merge_requests import COMMIT_SHA_PATTERN
 
 # Validate the commit ID before placing a webhook on the queue.
@@ -36,6 +37,7 @@ class HookAttributes(BaseModel):
     target_project_id: PositiveInt
     last_commit: dict[str, Any] = Field(default_factory=dict)
     oldrev: str | None = None
+    description: str | None = None
 
 
 class MergeRequestHook(BaseModel):
@@ -57,9 +59,52 @@ class MergeRequestHook(BaseModel):
             or {"draft", "work_in_progress", "target_branch"} & self.changes.keys()
         )
 
+    def changes_compatibility(self) -> bool:
+        action = self.object_attributes.action
+        return (
+            self.should_review()
+            or action in {"close", "merge"}
+            or (action == "update" and "description" in self.changes)
+        )
+
+    def has_linked_merge_requests(self, gitlab_url: str | None) -> bool:
+        change = self.changes.get("description")
+        descriptions = [self.object_attributes.description]
+        if isinstance(change, dict):
+            descriptions.extend((change.get("previous"), change.get("current")))
+        return any(
+            isinstance(value, str) and linked_merge_requests(value, gitlab_url)
+            for value in descriptions
+        )
+
+
+def _queue_compatibility(
+    event: MergeRequestHook,
+    key: str,
+    head: str,
+    jobs: ReviewJobRepository,
+    compatibility: CompatibilityRepository,
+    gitlab_url: str | None,
+) -> tuple[bool, bool]:
+    """Queue each affected owner once for this delivery."""
+    attrs = event.object_attributes
+    member = (attrs.target_project_id, attrs.iid)
+    owners = compatibility.compatibility_owners(member)
+    if event.has_linked_merge_requests(gitlab_url):
+        owners.add(member)
+    added = False
+    for owner in sorted(owners):
+        project_id, iid = owner
+        job_key = f"compatibility:hook:{key}:{member[0]}:{member[1]}:{iid}"
+        added |= jobs.enqueue(job_key, project_id, iid, head if owner == member else "")
+    return bool(owners), added
+
 
 def create_web_app(
-    webhook_token: bytes | None, lifespan: Lifespan[Starlette]
+    webhook_token: bytes | None,
+    lifespan: Lifespan[Starlette],
+    *,
+    gitlab_url: str | None = None,
 ) -> Starlette:
     """Serve the health route and enable webhooks when a token is configured."""
 
@@ -95,22 +140,36 @@ def create_web_app(
                 {"detail": "Invalid merge request event"}, status_code=400
             )
         attrs = event.object_attributes
-        if event.object_kind != "merge_request" or not event.should_review():
+        if event.object_kind != "merge_request":
             return JSONResponse({"status": "ignored"})
-        try:
-            head = commit_adapter.validate_python(attrs.last_commit.get("id"))
-        except ValidationError:
-            return JSONResponse(
-                {"detail": "Missing merge request commit SHA"}, status_code=400
-            )
+        regular = event.should_review()
+        head = ""
+        if regular:
+            try:
+                head = commit_adapter.validate_python(attrs.last_commit.get("id"))
+            except ValidationError:
+                return JSONResponse(
+                    {"detail": "Missing merge request commit SHA"}, status_code=400
+                )
         # GitLab reuses Idempotency-Key on retries. Older deliveries can be
         # deduplicated by payload, and review plans also deduplicate diff versions.
         delivery = request.headers.get("Idempotency-Key")
         key = hashlib.sha256(delivery.encode() if delivery else payload).hexdigest()
         jobs: ReviewJobRepository = request.app.state.jobs
-        added = await run_in_threadpool(
+        added = regular and await run_in_threadpool(
             jobs.enqueue, key, attrs.target_project_id, attrs.iid, head
         )
+        compatibility: CompatibilityRepository | None = getattr(
+            request.app.state, "compatibility", None
+        )
+        affected = False
+        if compatibility is not None and event.changes_compatibility():
+            affected, queued = await run_in_threadpool(
+                _queue_compatibility, event, key, head, jobs, compatibility, gitlab_url
+            )
+            added |= queued
+        if not regular and not affected:
+            return JSONResponse({"status": "ignored"})
         return JSONResponse(
             {"status": "queued" if added else "duplicate"},
             status_code=202 if added else 200,

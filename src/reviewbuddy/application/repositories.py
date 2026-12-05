@@ -17,6 +17,48 @@ class Job:
     attempts: int
     failure_reason: str | None = None
 
+    @property
+    def compatibility(self) -> bool:
+        return self.key.startswith("compatibility:")
+
+
+MergeRequestId = tuple[int, int]
+
+
+@dataclass(frozen=True)
+class CompatibilityReport:
+    """Keep the rendered note so a retry can resume publication."""
+
+    revision: str
+    body: str
+    published: bool
+
+
+class CompatibilityRepository(Protocol):
+    """Track declarations, their companions, and the latest report."""
+
+    def compatibility_owners(self, member: MergeRequestId) -> set[MergeRequestId]:
+        ...
+
+    def active_compatibility_owners(self) -> list[MergeRequestId]:
+        ...
+
+    def track_compatibility(
+        self, owner: MergeRequestId, members: set[MergeRequestId], *, active: bool
+    ) -> None:
+        ...
+
+    def compatibility_report(self, owner: MergeRequestId) -> CompatibilityReport | None:
+        ...
+
+    def save_compatibility_report(
+        self, owner: MergeRequestId, report: CompatibilityReport
+    ) -> None:
+        ...
+
+    def queue_compatibility_scan(self, owner: MergeRequestId) -> bool:
+        ...
+
 
 @dataclass(frozen=True)
 class StoredReview:

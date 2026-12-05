@@ -11,7 +11,10 @@ from agno.learn.schemas import EntityMemory
 
 from ..application.publication import Note, PublicationPlan
 from ..application.repositories import (
+    CompatibilityReport,
+    CompatibilityRepository,
     Job,
+    MergeRequestId,
     ProjectMemoryRepository,
     ReviewJobRepository,
     ReviewPlanRepository,
@@ -20,7 +23,9 @@ from ..application.repositories import (
 from .diff_position import decode_position, encode_position
 
 
-class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
+class SqliteReviewRepository(
+    ReviewJobRepository, ReviewPlanRepository, CompatibilityRepository
+):
     """Keep the review queue and publication plans across restarts."""
 
     def __init__(self, path: Path):
@@ -48,6 +53,24 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
                     plan TEXT NOT NULL,
                     done INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS compatibility_groups (
+                    project_id INTEGER NOT NULL,
+                    iid INTEGER NOT NULL,
+                    active INTEGER NOT NULL,
+                    revision TEXT,
+                    body TEXT,
+                    published INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (project_id, iid)
+                );
+                CREATE TABLE IF NOT EXISTS compatibility_members (
+                    owner_project INTEGER NOT NULL,
+                    owner_iid INTEGER NOT NULL,
+                    member_project INTEGER NOT NULL,
+                    member_iid INTEGER NOT NULL,
+                    PRIMARY KEY (owner_project, owner_iid, member_project, member_iid)
+                );
+                CREATE INDEX IF NOT EXISTS compatibility_member_lookup
+                    ON compatibility_members(member_project, member_iid);
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
             if "failure_reason" not in columns:
@@ -135,6 +158,88 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
                 (time.time(), max_per_project),
             ).fetchone()
         return Job(*row) if row else None
+
+    def queue_compatibility_scan(self, owner: MergeRequestId) -> bool:
+        """Coalesce polling refreshes while an owner already has one queued."""
+        with self._connect() as db:
+            row = db.execute(
+                """
+                INSERT INTO jobs (key, project_id, iid, head, available_at)
+                VALUES (?, ?, ?, '', ?)
+                ON CONFLICT(project_id, key) DO UPDATE SET state = 'queued',
+                    attempts = 0, failure_reason = NULL,
+                    available_at = excluded.available_at
+                    WHERE jobs.state IN ('done', 'failed')
+                """,
+                (f"compatibility:poll:{owner[1]}", *owner, time.time()),
+            )
+            return row.rowcount > 0
+
+    def compatibility_owners(self, member: MergeRequestId) -> set[MergeRequestId]:
+        """Find groups to refresh after an MR event, including its own group."""
+        with self._connect() as db:
+            rows = db.execute(
+                """
+                SELECT owner_project, owner_iid FROM compatibility_members
+                    WHERE member_project = ? AND member_iid = ?
+                UNION SELECT project_id, iid FROM compatibility_groups
+                    WHERE project_id = ? AND iid = ? AND active = 1
+                """,
+                (*member, *member),
+            )
+            return set(rows)
+
+    def active_compatibility_owners(self) -> list[MergeRequestId]:
+        with self._connect() as db:
+            return db.execute(
+                "SELECT project_id, iid FROM compatibility_groups WHERE active = 1"
+            ).fetchall()
+
+    def track_compatibility(
+        self, owner: MergeRequestId, members: set[MergeRequestId], *, active: bool
+    ) -> None:
+        """Replace group membership and its reverse lookup atomically."""
+        with self._connect() as db:
+            db.execute(
+                """
+                INSERT INTO compatibility_groups (project_id, iid, active) VALUES (?, ?, ?)
+                ON CONFLICT(project_id, iid) DO UPDATE SET active = excluded.active
+                """,
+                (*owner, active),
+            )
+            db.execute(
+                "DELETE FROM compatibility_members WHERE owner_project = ? AND owner_iid = ?",
+                owner,
+            )
+            db.executemany(
+                "INSERT INTO compatibility_members VALUES (?, ?, ?, ?)",
+                ((*owner, *member) for member in members),
+            )
+
+    def compatibility_report(
+        self, owner: MergeRequestId
+    ) -> CompatibilityReport | None:
+        with self._connect() as db:
+            row = db.execute(
+                """
+                SELECT revision, body, published FROM compatibility_groups
+                    WHERE project_id = ? AND iid = ? AND revision IS NOT NULL
+                """,
+                owner,
+            ).fetchone()
+        return CompatibilityReport(row[0], row[1], bool(row[2])) if row else None
+
+    def save_compatibility_report(
+        self, owner: MergeRequestId, report: CompatibilityReport
+    ) -> None:
+        with self._connect() as db:
+            db.execute(
+                """
+                UPDATE compatibility_groups SET revision = ?, body = ?, published = ?
+                    WHERE project_id = ? AND iid = ?
+                """,
+                (report.revision, report.body, report.published, *owner),
+            )
 
     def finish(self, job: Job) -> None:
         """Mark a successfully processed job as done."""

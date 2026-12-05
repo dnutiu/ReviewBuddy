@@ -393,6 +393,45 @@ GitLab CI runs the Python suites, Lean proofs, and TLA+ model checks in parallel
 See the [verification guide](verification/README.md) for local commands and the
 properties they check.
 
+## Review related merge requests
+
+Link related merge requests anywhere in the description of the MR that should
+receive the report. ReviewBuddy recognizes GitLab shorthand such as `!42`,
+`backend!87` for a project in the same namespace, and `platform/backend!87`.
+It also recognizes merge request URLs from the configured GitLab instance,
+including Markdown links. You can link up to eight companions. All participating
+MRs should be open and ready for review.
+
+ReviewBuddy checks the pinned diffs and source files together and posts one
+advisory compatibility report on the declaring MR. A finding cites both sides
+of the mismatch. The report identifies missing references and gaps in coverage.
+Individual merge requests receive their usual reviews and approval decisions.
+
+For cross-project reviews, give the service account access to all participating
+projects and list their GitLab project IDs together in a group:
+
+```yaml
+review:
+  compatibility:
+    allowed_project_groups:
+      - [42, 84, 105, 117, 129]
+      - [210, 225]
+```
+
+Any project in a group can host a report that uses evidence from other projects
+in that group. The order of IDs is irrelevant, so `[1, 2, 3]` and `[3, 2, 1]`
+define the same group. When groups overlap, two projects can share evidence if
+they appear together in at least one group. Link the specific MRs to review in
+the description of the MR that should receive the report.
+
+If upgrading from `allowed_project_pairs`, replace that setting with
+`allowed_project_groups`. Each list grants access in both directions.
+
+Polling refreshes explicitly linked companions even if their projects are outside
+the polling list. In webhook mode, configure merge request events for every
+participating project so pushes, retargeting, and state changes refresh the report.
+Remove the MR references to mark the report inactive.
+
 ## Review lifecycle and memory
 
 - Webhooks queue opens, reopens, new commits, target branch changes, and

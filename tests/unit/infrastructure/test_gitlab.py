@@ -202,3 +202,35 @@ def test_approval_submits_the_exact_reviewed_commit(
         return httpx.Response(status)
 
     assert gitlab_gateway(respond).approve(42, 3, refs.head_sha) is approved
+
+
+def test_compatibility_upsert_updates_only_the_bot_note(gitlab_gateway):
+    marker = "<!-- reviewbuddy-compatibility -->"
+    notes = [{"id": 1, "author": {"id": 2}, "body": f"Impostor\n\n{marker}"}]
+    writes = []
+
+    def respond(request):
+        path = request.url.path
+        if path == "/api/v4/user":
+            return httpx.Response(200, json={"id": 7})
+        if request.method == "GET":
+            assert path == "/api/v4/projects/42/merge_requests/3/notes"
+            return httpx.Response(200, json=notes)
+        writes.append((request.method, path))
+        data = json.loads(request.content)
+        if request.method == "POST":
+            notes.append({"id": 5, "author": {"id": 7}, **data})
+        else:
+            assert path.endswith("/5")
+            notes[1].update(data)
+        return httpx.Response(200)
+
+    gateway = gitlab_gateway(respond)
+    gateway.upsert_compatibility_note(42, 3, "Initial report")
+    # Rediscover the note after restarting with a fresh gateway.
+    gateway = gitlab_gateway(respond)
+    gateway.upsert_compatibility_note(42, 3, "Initial report")
+    gateway.upsert_compatibility_note(42, 3, "New report")
+    assert [method for method, _ in writes] == ["POST", "PUT"]
+    assert notes[0]["body"].startswith("Impostor")
+    assert notes[1]["body"] == f"New report\n\n{marker}"

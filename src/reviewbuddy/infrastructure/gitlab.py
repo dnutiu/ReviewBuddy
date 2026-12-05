@@ -4,6 +4,7 @@ import re
 from collections.abc import Iterator
 from datetime import datetime
 from typing import Annotated, Any
+from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel, PositiveInt, StringConstraints, field_validator
@@ -138,6 +139,33 @@ class GitLabGateway:
         if project.id != project_id:
             raise ValueError("GitLab returned an unexpected project")
         return Project(project.id, project.path_with_namespace, project.namespace.id)
+
+    def project_id_by_path(self, path: str) -> int:
+        """Resolve a same-instance project path to its numeric ID."""
+        project = _ProjectResponse.model_validate(
+            self._get(f"projects/{quote(path, safe='')}")
+        )
+        if project.path_with_namespace.casefold() != path.casefold():
+            raise MergeRequestUnavailable(404)
+        return project.id
+
+    def upsert_compatibility_note(self, project_id: int, iid: int, body: str) -> None:
+        """Update the owner's existing bot-authored report or create it once."""
+        if self.user_id is None:
+            self.user_id = int(self._get("user")["id"])
+        marker = "<!-- reviewbuddy-compatibility -->"
+        body = f"{body}\n\n{marker}"
+        path = f"{self._mr_path(project_id, iid)}/notes"
+        for note in self._pages(path):
+            if note["author"]["id"] == self.user_id and note["body"].endswith(
+                f"\n\n{marker}"
+            ):
+                if note["body"] != body:
+                    self._check_status(
+                        self.client.put(f"{path}/{int(note['id'])}", json={"body": body})
+                    )
+                return
+        self._check_status(self.client.post(path, json={"body": body}))
 
     def merge_request(self, project_id: int, iid: int) -> MergeRequest:
         """Read the requested merge request and its current revision."""

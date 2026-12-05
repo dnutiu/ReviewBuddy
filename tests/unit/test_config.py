@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pytest
 from pydantic import ValidationError
 
-from reviewbuddy.config import GitLabConfig, Secrets, Settings
+from reviewbuddy.config import CompatibilityConfig, GitLabConfig, Secrets, Settings
 
 
 @pytest.fixture
@@ -52,6 +52,22 @@ def test_repository_retention_can_be_overridden(compose_config, monkeypatch):
     monkeypatch.setenv("REVIEW__REPOSITORY_RETENTION_DAYS", "45")
 
     assert Settings().review.repository_retention_days == 45
+
+
+def test_compatibility_groups_are_unordered_and_deduplicated():
+    config = CompatibilityConfig(
+        allowed_project_groups=[[1, 2, 3], [3, 2, 1], [4, 5, 6, 7, 8]]
+    )
+    assert config.allowed_project_groups == {
+        frozenset({1, 2, 3}),
+        frozenset({4, 5, 6, 7, 8}),
+    }
+
+
+@pytest.mark.parametrize("group", [[1, 1], [1, 0]])
+def test_compatibility_groups_require_two_distinct_positive_project_ids(group):
+    with pytest.raises(ValidationError):
+        CompatibilityConfig(allowed_project_groups=[group])
 
 
 def test_mcp_servers_are_loaded_from_yaml(compose_config, tmp_path, monkeypatch):

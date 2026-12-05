@@ -92,6 +92,7 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
                 name="review-coordinator",
             )
             app.state.jobs = jobs
+            app.state.compatibility = jobs
             app.state.worker = worker
             app.state.poller = None
             threads = [worker]
@@ -119,12 +120,17 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
                         kwargs={
                             "interval_seconds": settings.gitlab.poll_interval_seconds,
                             "project_ids": settings.gitlab.poll_project_ids,
+                            "compatibility": jobs,
+                            "gitlab_url": gitlab_url,
                         },
                         daemon=True,
                         name="gitlab-poller",
                     )
                     app.state.poller = poller
                     threads.append(poller)
+                else:
+                    for owner in jobs.active_compatibility_owners():
+                        jobs.queue_compatibility_scan(owner)
                 for thread in threads:
                     thread.start()
                 scheduler.start()
@@ -144,4 +150,4 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
                 finally:
                     gitlab.close()
 
-    return create_web_app(webhook_token, lifespan)
+    return create_web_app(webhook_token, lifespan, gitlab_url=settings.gitlab.url)

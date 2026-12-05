@@ -74,7 +74,9 @@ class SourceRevision(Protocol):
         """Return the commits that define the diff."""
         ...
 
-    def patch(self) -> Patch:
+    def patch(
+        self, *, max_files: int | None = None, max_patch_bytes: int | None = None
+    ) -> Patch:
         """Read the changes and report any gaps in the patch."""
         ...
 

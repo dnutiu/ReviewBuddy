@@ -143,12 +143,15 @@ class GitCheckout:
         gitlab_url: str,
         token: str,
         config: ReviewConfig,
+        *,
+        compatibility_owner: tuple[int, int] | None = None,
     ):
         """Set the cache location and GitLab connection details."""
         self.cache = cache.resolve() / origin
         self.gitlab_url = gitlab_url
         self.token = token
         self.config = config
+        self.compatibility_owner = compatibility_owner
 
     def _repository_url(self, project: Project) -> str:
         """Build the clone URL from the configured host and the project path."""
@@ -173,6 +176,9 @@ class GitCheckout:
         worktrees = cache / "worktrees" / str(project.id)
         worktrees.mkdir(parents=True, exist_ok=True)
         path = worktrees / f"mr-{iid}"
+        if self.compatibility_owner is not None:
+            owner_project, owner_iid = self.compatibility_owner
+            path = worktrees / f"mr-{iid}-compat-{owner_project}-{owner_iid}"
         with (worktrees / ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not project_path.exists():
@@ -249,7 +255,9 @@ class GitRevision:
         self.refs = refs
         self.config = config
 
-    def patch(self) -> Patch:
+    def patch(
+        self, *, max_files: int | None = None, max_patch_bytes: int | None = None
+    ) -> Patch:
         """Read changed files and their diffs within the review limits.
 
         Record gaps when a binary, submodule, or large change keeps the full
@@ -266,9 +274,12 @@ class GitRevision:
             )
 
         fields = iter(raw.rstrip(b"\0").split(b"\0")) if raw else iter(())
-        remaining = self.config.max_patch_bytes
+        file_limit = self.config.max_files if max_files is None else max_files
+        remaining = (
+            self.config.max_patch_bytes if max_patch_bytes is None else max_patch_bytes
+        )
         for index, entry in enumerate(fields):
-            if index >= self.config.max_files:
+            if index >= file_limit:
                 patch.limitations.append(
                     "Additional files exceeded the configured file limit."
                 )

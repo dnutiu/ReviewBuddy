@@ -9,6 +9,7 @@ from pathlib import Path
 import httpx
 from pydantic import SecretStr
 
+from ..application.compatibility import ReviewCompatibility
 from ..application.ports import RemoteRequestError, ReviewFailure
 from ..application.repositories import Job
 from ..application.review import ReviewMergeRequest, report_review_failure
@@ -82,22 +83,36 @@ class ReviewTask:
         token = self.gitlab_token.get_secret_value()
         gitlab = GitLabGateway(url, token)
         try:
-            if job.failure_reason is not None:
+            if job.failure_reason is not None and not job.compatibility:
                 report_review_failure(
                     gitlab, self.plans, self.origin, job, job.failure_reason
                 )
                 return
+            owner = (job.project_id, job.iid)
+            checkout = GitCheckout(
+                self.data_dir / "repositories", self.origin, url, token, config,
+                compatibility_owner=owner if job.compatibility else None,
+            )
+            engine = AgnoReviewEngine(
+                self.settings,
+                self.model_api_key.get_secret_value() if self.model_api_key else None,
+            )
+            if job.compatibility:
+                ReviewCompatibility(
+                    gateway=gitlab,
+                    repository=self.plans,
+                    checkout=checkout,
+                    engine=engine,
+                    gitlab_url=url,
+                    allowed_project_groups=config.compatibility.allowed_project_groups,
+                    max_files=config.max_files,
+                    max_patch_bytes=config.max_patch_bytes,
+                ).run(owner, job.failure_reason)
+                return
             ReviewMergeRequest(
                 merge_requests=gitlab,
-                checkout=GitCheckout(
-                    self.data_dir / "repositories", self.origin, url, token, config
-                ),
-                engine=AgnoReviewEngine(
-                    self.settings,
-                    self.model_api_key.get_secret_value()
-                    if self.model_api_key
-                    else None,
-                ),
+                checkout=checkout,
+                engine=engine,
                 plans=self.plans,
                 memory=self.memory,
                 origin=self.origin,
