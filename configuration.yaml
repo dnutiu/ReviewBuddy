@@ -17,7 +17,7 @@ review:
   max_concurrent_reviews: 10
   max_concurrent_reviews_per_project: 5
   max_files: 60
-  max_patch_bytes: 120000
+  max_patch_bytes: 500000
   max_tool_calls: 24
   repository_retention_days: 30
 
