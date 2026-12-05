@@ -12,6 +12,17 @@ and clean reviews can optionally be approved.
 [Test ReviewBuddy with Docker Compose](docs/user-guide.md) using the default
 `configuration.yaml` and your credentials in `.env`.
 
+## Demo merge requests
+
+- A clean review of the severity breakdown in GitLab review summaries.
+  [MR !1](https://gitlab.nuculabs.dev/dnutiu/reviewbuddy/-/merge_requests/1)
+- One high-severity inline finding for a change that drops earlier findings on
+  the same file. [MR !2](https://gitlab.nuculabs.dev/dnutiu/reviewbuddy/-/merge_requests/2)
+- Eight inline findings across polling, review validation, and publication.
+  [MR !3](https://gitlab.nuculabs.dev/dnutiu/reviewbuddy/-/merge_requests/3)
+
+MRs !2 and !3 contain intentional defects and passed GitLab CI.
+
 ## Configure GitLab and the reviewer
 
 1. Use `configuration.yaml` for the default polling settings. Set the GitLab
