@@ -14,6 +14,9 @@ from pydantic_settings import (
 )
 
 
+ModelProvider = Literal["openai", "anthropic", "google"]
+
+
 class Options(BaseModel):
     """Give each settings section common rules for keys and whitespace."""
 
@@ -23,7 +26,7 @@ class Options(BaseModel):
 class ModelConfig(Options):
     """Choose the review model and set its reasoning level and timeout."""
 
-    provider: Literal["openai"]
+    provider: ModelProvider
     id: str = Field(min_length=1)
     reasoning_effort: Literal["low", "medium", "high"] | None = None
     timeout_seconds: float = Field(default=90, gt=0, le=300)
@@ -112,9 +115,13 @@ class Secrets(BaseSettings):
 
     gitlab_token: SecretStr
     gitlab_webhook_token: SecretStr | None = None
-    openai_api_key: SecretStr
+    openai_api_key: SecretStr | None = None
+    anthropic_api_key: SecretStr | None = None
+    google_api_key: SecretStr | None = None
 
-    @field_validator("gitlab_token", "gitlab_webhook_token", "openai_api_key")
+    @field_validator(
+        "gitlab_token", "gitlab_webhook_token", "openai_api_key", "anthropic_api_key", "google_api_key",
+    )
     @classmethod
     def validate_secret(cls, value: SecretStr | None) -> SecretStr | None:
         """Check that any supplied credential has a value and no whitespace."""
@@ -123,3 +130,11 @@ class Secrets(BaseSettings):
         ):
             raise ValueError("secret must be nonempty and contain no whitespace")
         return value
+
+    def require_model_api_key(self, provider: ModelProvider) -> SecretStr:
+        """Return the credential for the selected provider or report what's missing."""
+        name = f"{provider}_api_key"
+        api_key = getattr(self, name)
+        if api_key is None:
+            raise ValueError(f"{name.upper()} is required for model.provider={provider}")
+        return api_key

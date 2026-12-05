@@ -7,11 +7,33 @@ from unittest.mock import Mock, patch
 
 import pytest
 from agno.exceptions import ModelAuthenticationError, ModelProviderError
+from agno.models.anthropic import Claude
+from agno.models.google import Gemini
+from agno.models.openai import OpenAIResponses
 from agno.run.base import RunStatus
 
 from reviewbuddy.application.ports import ReviewFailure, SourceRevision
+from reviewbuddy.config import ModelConfig
 from reviewbuddy.domain.reviews import FileDiff, Finding, Patch, ReviewResult
-from reviewbuddy.infrastructure.agno import AgnoReviewEngine, FindingResponse, ReviewResponse
+from reviewbuddy.infrastructure.agno import AgnoReviewEngine, FindingResponse, ReviewResponse, build_model
+
+
+@pytest.mark.parametrize(("provider", "model_id", "model_class", "effort_field", "effort"), [
+    ("openai", "gpt-6-luna", OpenAIResponses, "reasoning_effort", "medium"),
+    ("anthropic", "claude-opus-5-5", Claude, "output_config", {"effort": "medium"}),
+    ("google", "gemini-4-neon", Gemini, "thinking_level", "medium"),
+])
+def test_model_factory_applies_provider_settings(provider, model_id, model_class, effort_field, effort):
+    config = ModelConfig(provider=provider, id=model_id, reasoning_effort="medium", timeout_seconds=45)
+
+    model = build_model(config, "fake-key")
+
+    assert isinstance(model, model_class)
+    assert model.id == model_id
+    assert model.api_key == "fake-key"
+    assert model.timeout == 45
+    assert getattr(model, effort_field) == effort
+    assert model.supports_native_structured_outputs
 
 
 @pytest.fixture

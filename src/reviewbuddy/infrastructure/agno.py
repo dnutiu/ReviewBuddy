@@ -1,4 +1,4 @@
-"""Use Agno and OpenAI to review a merge request and collect findings."""
+"""Use Agno to review a merge request and collect findings."""
 
 import json
 from dataclasses import asdict
@@ -7,6 +7,9 @@ from typing import Literal
 
 from agno.agent import Agent
 from agno.exceptions import ModelAuthenticationError, ModelProviderError
+from agno.models.anthropic import Claude
+from agno.models.base import Model
+from agno.models.google import Gemini
 from agno.models.openai import OpenAIResponses
 from agno.run.base import RunStatus
 from agno.skills import LocalSkills, Skills
@@ -38,8 +41,25 @@ class ReviewResponse(BaseModel):
     findings: list[FindingResponse]
 
 
-def build_model(config: ModelConfig, api_key: str) -> OpenAIResponses:
-    """Create the OpenAI model using the configured ID, timeout, and reasoning level."""
+def build_model(config: ModelConfig, api_key: str) -> Model:
+    """Create the configured model with its provider's request options."""
+    if config.provider == "anthropic":
+        return Claude(
+            id=config.id,
+            api_key=api_key,
+            timeout=config.timeout_seconds,
+            output_config={"effort": config.reasoning_effort} if config.reasoning_effort else None,
+            max_tokens=12000,
+            client_params={"max_retries": 0},
+        )
+    if config.provider == "google":
+        return Gemini(
+            id=config.id,
+            api_key=api_key,
+            timeout=config.timeout_seconds,
+            thinking_level=config.reasoning_effort,
+            max_output_tokens=12000,
+        )
     return OpenAIResponses(
         id=config.id,
         api_key=api_key,

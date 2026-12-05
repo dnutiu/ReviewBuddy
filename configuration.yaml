@@ -6,6 +6,7 @@ gitlab:
   poll_project_ids: []
 
 model:
+  # See the README for provider and model ID examples.
   provider: openai
   id: gpt-6-luna
   reasoning_effort: medium

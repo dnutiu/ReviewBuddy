@@ -4,8 +4,8 @@
 
 <h1 align="center">ReviewBuddy</h1>
 
-ReviewBuddy is a self-hosted GitLab merge request reviewer powered by Agno and
-OpenAI. It checks the exact diff, reads related source files, and posts
+ReviewBuddy is a self-hosted GitLab merge request reviewer powered by Agno.
+It checks the exact diff, reads related source files, and posts
 actionable findings as inline GitLab threads. Each review includes a summary,
 and clean reviews can optionally be approved.
 
@@ -25,10 +25,40 @@ and clean reviews can optionally be approved.
    On installations without service accounts, use a dedicated bot user with the
    same project access.
    [GitLab service accounts](https://docs.gitlab.com/user/profile/service_accounts/)
-3. Inject `GITLAB_TOKEN` and `OPENAI_API_KEY` as environment variables. Webhook
+3. Inject `GITLAB_TOKEN` and the selected model's API key as environment variables. Webhook
    mode also requires a separate random `GITLAB_WEBHOOK_TOKEN`. Docker Compose
    accepts them from the shell or an ignored `.env` file. Pydantic Settings
    loads the non-secret settings from YAML.
+
+### Choose the review model
+
+Set `model.provider` and `model.id` in `configuration.yaml`, then provide the
+API key for that provider.
+
+| `model.provider` | `model.id` example | Environment variable |
+| --- | --- | --- |
+| `openai` | `gpt-6-luna` (default) | `OPENAI_API_KEY` |
+| `anthropic` | `claude-opus-5-5` | `ANTHROPIC_API_KEY` |
+| `google` | `gemini-4-neon` | `GOOGLE_API_KEY` |
+
+```yaml
+model:
+  provider: google
+  id: gemini-4-neon
+  reasoning_effort: medium
+  timeout_seconds: 90
+```
+
+`reasoning_effort` is optional and accepts `low`, `medium`, or `high` when
+the selected model supports that level. Omitting it uses the provider's default.
+Gemini 4 Neon requires a paid Gemini API project.
+[Claude model IDs](https://platform.claude.com/docs/en/about-claude/models/overview)
+[Gemini 4 Neon](https://aistudio.google.com/docs/models/gemini-4-neon)
+
+`MODEL__PROVIDER` and `MODEL__ID` override the YAML values, including in
+Compose. Compose also accepts the legacy `OPENAI_MODEL` variable as a fallback
+for `MODEL__ID`. Remove that variable from `.env` when switching providers
+through YAML.
 
 ### Webhook mode
 
@@ -54,8 +84,8 @@ The first scan includes existing open, non-draft merge requests. Leave
 `poll_project_ids` empty to discover active projects where the service account
 has membership, or specify numeric project IDs to limit the scope. Polling
 queues each ready diff once, including across restarts. The health endpoint
-listens on loopback. ReviewBuddy only needs outbound access to GitLab and
-OpenAI. [GitLab Projects API](https://docs.gitlab.com/api/projects/#list-all-projects)
+listens on loopback. ReviewBuddy needs outbound access to GitLab and the
+selected model provider. [GitLab Projects API](https://docs.gitlab.com/api/projects/#list-all-projects)
 
 If upgrading a single-project deployment, keep its existing `gitlab.project_id`
 for the first startup so ReviewBuddy can import the queued jobs and publication
@@ -134,7 +164,7 @@ Restart the deployment after updating the ConfigMap or Secret.
   the retention period.
 - The default prompt prioritizes actionable regressions, with Agno skills for
   correctness, defensive security, and compatibility. ReviewBuddy sends diff
-  and relevant source text to the configured OpenAI model. Its code tools read
+  and relevant source text to the configured model provider. Its code tools read
   tracked Git blobs and paths, and reviewing a change never runs project code.
 - The worker validates inline positions and rechecks the MR revision before
   publishing. If GitLab rejects an inline position, it publishes a regular note

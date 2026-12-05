@@ -37,10 +37,10 @@ def make_settings(monkeypatch, tmp_path):
         if name.upper().startswith(("GITLAB__", "MODEL__", "REVIEW__")):
             monkeypatch.delenv(name)
 
-    def create(*, gitlab=None, review=None):
+    def create(*, gitlab=None, model=None, review=None):
         return Settings(
             gitlab={"url": "https://gitlab.example.test", **(gitlab or {})},
-            model={"provider": "openai", "id": "test"},
+            model={"provider": "openai", "id": "test", **(model or {})},
             review=review or {},
             system_prompt="Review the patch.",
             instructions=["Read changed code."],

@@ -29,10 +29,13 @@ GITLAB_TOKEN=your_gitlab_personal_access_token
 OPENAI_API_KEY=your_openai_api_key
 ```
 
-If your OpenAI API project uses a different model, add `OPENAI_MODEL` with that
-model's ID. Compose reads `.env` from the repository root and passes the
-configured values to the running container. Git and the Docker build both
-ignore `.env`. [Docker Compose environment files](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/#env-file)
+To use Claude Opus or Gemini 4 Neon, set `model.provider` and `model.id` in
+`configuration.yaml` and supply the matching API key in `.env`.
+[Model and credential options](../README.md#choose-the-review-model)
+
+Compose reads `.env` from the repository root and passes the configured values
+to the running container. Git and the Docker build both ignore `.env`.
+[Docker Compose environment files](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/#env-file)
 
 ## 3. Start ReviewBuddy
 
@@ -41,8 +44,8 @@ docker compose up
 ```
 
 The logs appear in the terminal. The default setup uses outbound connections
-to GitLab and OpenAI and publishes no host ports. If you have an older
-ReviewBuddy image, run `docker compose up --build` once to rebuild it.
+to GitLab and the selected model provider and publishes no host ports. If you
+have an older ReviewBuddy image, run `docker compose up --build` to rebuild it.
 
 ## 4. Check a review in GitLab
 

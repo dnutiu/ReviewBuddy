@@ -3,7 +3,7 @@
 import time
 from dataclasses import asdict
 from datetime import UTC, timedelta
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 import pytest
@@ -99,6 +99,33 @@ def test_webhook_mode_requires_the_webhook_token(make_settings, tmp_path):
 
     with pytest.raises(ValueError, match="GITLAB_WEBHOOK_TOKEN"):
         create_app(settings, secrets, tmp_path)
+
+
+@pytest.mark.parametrize(("provider", "variable"), [
+    ("openai", "OPENAI_API_KEY"),
+    ("anthropic", "ANTHROPIC_API_KEY"),
+    ("google", "GOOGLE_API_KEY"),
+])
+def test_app_requires_and_passes_only_the_selected_provider_key(
+    provider, variable, make_settings, tmp_path, monkeypatch,
+):
+    settings = make_settings(gitlab={"mode": "webhook"}, model={"provider": provider})
+    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GITLAB_TOKEN", "test-pat")
+    monkeypatch.setenv("GITLAB_WEBHOOK_TOKEN", "test-hook")
+    with pytest.raises(ValueError, match=variable):
+        create_app(settings, Secrets(), tmp_path)
+
+    monkeypatch.setenv(variable, "selected-key")
+    worker = Mock()
+    monkeypatch.setattr("reviewbuddy.bootstrap.work", worker)
+    with TestClient(create_app(settings, Secrets(), tmp_path)):
+        pass
+
+    task = worker.call_args.args[0]
+    assert task.settings.model.provider == provider
+    assert task.model_api_key.get_secret_value() == "selected-key"
 
 
 @pytest.mark.parametrize("mode", ["polling", "webhook"])

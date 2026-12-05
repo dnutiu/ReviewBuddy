@@ -22,7 +22,7 @@ def task(tmp_path, jobs, make_settings, secrets):
         plans=jobs,
         memory=SqliteProjectMemoryRepository(tmp_path / "memory.sqlite3"),
         gitlab_token=secrets.gitlab_token,
-        openai_api_key=secrets.openai_api_key,
+        model_api_key=secrets.require_model_api_key("openai"),
     )
 
 

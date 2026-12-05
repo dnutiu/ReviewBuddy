@@ -32,6 +32,7 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
         if secrets.gitlab_webhook_token is None:
             raise ValueError("GITLAB_WEBHOOK_TOKEN is required in webhook mode")
         webhook_token = secrets.gitlab_webhook_token.get_secret_value().encode()
+    model_api_key = secrets.require_model_api_key(settings.model.provider)
 
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
@@ -58,7 +59,7 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
                 plans=jobs,
                 memory=memory,
                 gitlab_token=secrets.gitlab_token,
-                openai_api_key=secrets.openai_api_key,
+                model_api_key=model_api_key,
             )
             capacity = settings.review.max_concurrent_reviews
             make_pool = partial(

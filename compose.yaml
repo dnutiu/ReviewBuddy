@@ -7,8 +7,11 @@ services:
     environment:
       REVIEWBUDDY_CONFIG: /etc/reviewbuddy/config.yaml
       GITLAB__URL: ${GITLAB_URL:-}
-      MODEL__ID: ${OPENAI_MODEL:-}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY}
+      MODEL__PROVIDER: ${MODEL__PROVIDER:-}
+      MODEL__ID: ${MODEL__ID:-${OPENAI_MODEL:-}}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
       GITLAB_TOKEN: ${GITLAB_TOKEN:?Set GITLAB_TOKEN}
     volumes:
       - reviewbuddy-data:/data

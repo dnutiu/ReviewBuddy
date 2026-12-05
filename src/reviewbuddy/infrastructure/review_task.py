@@ -32,7 +32,7 @@ class ReviewTask:
     plans: SqliteReviewRepository
     memory: SqliteProjectMemoryRepository
     gitlab_token: SecretStr
-    openai_api_key: SecretStr
+    model_api_key: SecretStr
 
     def __call__(self, job: Job) -> str | None:
         """Run the job and return a safe explanation if it fails."""
@@ -81,7 +81,7 @@ class ReviewTask:
             ReviewMergeRequest(
                 merge_requests=gitlab,
                 checkout=GitCheckout(self.data_dir / "repositories", self.origin, url, token, config),
-                engine=AgnoReviewEngine(self.settings, self.openai_api_key.get_secret_value()),
+                engine=AgnoReviewEngine(self.settings, self.model_api_key.get_secret_value()),
                 plans=self.plans,
                 memory=self.memory,
                 origin=self.origin,
