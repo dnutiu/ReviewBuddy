@@ -69,7 +69,11 @@ def plan_publication(
     if decision.summary.strip():
         summary += f"\n\n{_safe_text(decision.summary, 700)}"
     if decision.limitations:
-        summary += "\n\n" + "\n".join(f"- {_safe_text(reason, 500)}" for reason in decision.limitations[:10])
+        summary += "\n\n" + "\n".join(
+            f"- {_safe_text(reason, 500)}" for reason in decision.limitations[:10]
+        )
         if len(decision.limitations) > 10:
             summary += f"\n- {len(decision.limitations) - 10} additional limitations"
-    return PublicationPlan(notes, summary, decision.verdict, auto_approve and decision.verdict == "clean")
+    return PublicationPlan(
+        notes, summary, decision.verdict, auto_approve and decision.verdict == "clean"
+    )

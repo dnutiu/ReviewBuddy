@@ -40,15 +40,25 @@ def test_review_task_defers_when_an_existing_worker_holds_the_lock(task, refs):
         review.assert_called_once_with(job)
 
 
-@pytest.mark.parametrize(("failure", "message"), [
-    (httpx.ReadTimeout("Internal details"), "A request to GitLab timed out."),
-    (httpx.ConnectError("Internal details"), "The worker could not connect to GitLab."),
-    (RemoteRequestError(503), "GitLab returned HTTP 503."),
-])
-def test_review_task_closes_failed_gitlab_connections(task, refs, monkeypatch, failure, message):
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        (httpx.ReadTimeout("Internal details"), "A request to GitLab timed out."),
+        (
+            httpx.ConnectError("Internal details"),
+            "The worker could not connect to GitLab.",
+        ),
+        (RemoteRequestError(503), "GitLab returned HTTP 503."),
+    ],
+)
+def test_review_task_closes_failed_gitlab_connections(
+    task, refs, monkeypatch, failure, message
+):
     gateway = Mock()
     gateway.merge_request.side_effect = failure
-    monkeypatch.setattr("reviewbuddy.infrastructure.review_task.GitLabGateway", lambda *args: gateway)
+    monkeypatch.setattr(
+        "reviewbuddy.infrastructure.review_task.GitLabGateway", lambda *args: gateway
+    )
 
     result = task(Job("delivery", 42, 3, refs.head_sha, 1))
 

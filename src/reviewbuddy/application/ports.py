@@ -78,7 +78,9 @@ class SourceRevision(Protocol):
         """Read the changes and report any gaps in the patch."""
         ...
 
-    def read_file(self, path: str, revision: str, start_line: int, line_count: int) -> str:
+    def read_file(
+        self, path: str, revision: str, start_line: int, line_count: int
+    ) -> str:
         """Read a range of lines from a file at the chosen revision."""
         ...
 
@@ -101,8 +103,12 @@ class ReviewEngine(Protocol):
     """Analyze the diff and propose findings for the workflow to verify."""
 
     def review(
-        self, project: Project, mr: MergeRequest, source: SourceRevision,
-        patch: Patch, history: list[str],
+        self,
+        project: Project,
+        mr: MergeRequest,
+        source: SourceRevision,
+        patch: Patch,
+        history: list[str],
     ) -> ReviewResult:
         """Review the patch using the source files and previous project outcomes."""
         ...

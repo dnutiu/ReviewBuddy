@@ -22,7 +22,9 @@ def clone(tmp_path):
     return create
 
 
-def test_cleanup_checks_recent_merge_requests_in_any_state(tmp_path, clone, gitlab_gateway, caplog):
+def test_cleanup_checks_recent_merge_requests_in_any_state(
+    tmp_path, clone, gitlab_gateway, caplog
+):
     old, recent, unavailable = (clone(project_id) for project_id in (1, 2, 3))
     other_origin = clone(1, origin="other-origin")
     interrupted = old.parent / ".pruned-4"
@@ -33,24 +35,37 @@ def test_cleanup_checks_recent_merge_requests_in_any_state(tmp_path, clone, gitl
         filters = request.url.params
         assert filters["scope"] == filters["state"] == "all"
         cutoff = datetime.fromisoformat(filters["created_after"])
-        assert before - timedelta(days=45) <= cutoff <= datetime.now(UTC) - timedelta(days=45)
+        assert (
+            before - timedelta(days=45)
+            <= cutoff
+            <= datetime.now(UTC) - timedelta(days=45)
+        )
         project_id = request.url.path.split("/")[-2]
         if project_id == "3":
             return httpx.Response(503)
-        return httpx.Response(200, json=[{"iid": 1, "state": "merged"}] if project_id == "2" else [])
+        return httpx.Response(
+            200, json=[{"iid": 1, "state": "merged"}] if project_id == "2" else []
+        )
 
-    prune_cached_repositories(tmp_path, "test-origin", gitlab_gateway(respond), 45, Event())
+    prune_cached_repositories(
+        tmp_path, "test-origin", gitlab_gateway(respond), 45, Event()
+    )
 
     assert not old.exists()
     assert not interrupted.exists()
     assert recent.exists()
     assert unavailable.exists()
     assert other_origin.exists()
-    assert ("reviewbuddy.infrastructure.repository_cleanup", logging.WARNING,
-            "GitLab could not check repository 3 for recent MRs (HTTP 503)") in caplog.record_tuples
+    assert (
+        "reviewbuddy.infrastructure.repository_cleanup",
+        logging.WARNING,
+        "GitLab could not check repository 3 for recent MRs (HTTP 503)",
+    ) in caplog.record_tuples
 
 
-def test_cleanup_keeps_an_active_worktree_until_its_review_releases_it(tmp_path, clone, gitlab_gateway):
+def test_cleanup_keeps_an_active_worktree_until_its_review_releases_it(
+    tmp_path, clone, gitlab_gateway
+):
     cached = clone(1)
     worktree = cached.parent / "worktrees" / "1" / "mr-42"
     worktree.mkdir(parents=True)

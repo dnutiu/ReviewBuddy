@@ -9,7 +9,9 @@ from reviewbuddy.application.ports import MergeRequestUnavailable, PollingSource
 from reviewbuddy.infrastructure.sqlite import SqliteReviewRepository
 
 
-def test_scans_deduplicate_diffs_across_restarts_without_requeueing_failures(jobs, merge_request, refs):
+def test_scans_deduplicate_diffs_across_restarts_without_requeueing_failures(
+    jobs, merge_request, refs
+):
     source = Mock(spec=PollingSource)
     source.open_merge_request_iids.side_effect = lambda _: iter([merge_request.iid])
     source.merge_request.return_value = merge_request
@@ -24,7 +26,9 @@ def test_scans_deduplicate_diffs_across_restarts_without_requeueing_failures(job
     assert reopened.claim(max_per_project=1) is None
 
     source.merge_request.return_value = replace(
-        merge_request, target_branch="release", diff_refs=replace(refs, start_sha="3" * 40),
+        merge_request,
+        target_branch="release",
+        diff_refs=replace(refs, start_sha="3" * 40),
     )
     assert poll_once(source, reopened, (42,), stop) == 1
     retargeted = reopened.claim(max_per_project=1)
@@ -36,10 +40,15 @@ def test_scans_deduplicate_diffs_across_restarts_without_requeueing_failures(job
     assert reopened.claim(max_per_project=1).attempts == 1
 
 
-def test_scan_skips_unavailable_projects_and_ineligible_requests(jobs, merge_request, refs):
+def test_scan_skips_unavailable_projects_and_ineligible_requests(
+    jobs, merge_request, refs
+):
     source = Mock(spec=PollingSource)
     source.member_project_ids.return_value = iter([7, 42])
-    source.open_merge_request_iids.side_effect = [MergeRequestUnavailable(403), iter([1, 2, 4, 5, 3])]
+    source.open_merge_request_iids.side_effect = [
+        MergeRequestUnavailable(403),
+        iter([1, 2, 4, 5, 3]),
+    ]
     source.merge_request.side_effect = [
         replace(merge_request, iid=1, draft=True),
         replace(merge_request, iid=2, diff_refs=None),

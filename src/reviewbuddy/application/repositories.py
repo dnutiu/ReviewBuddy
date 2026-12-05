@@ -29,7 +29,15 @@ class StoredReview:
 class ReviewJobRepository(Protocol):
     """Store webhook jobs and track their progress through the worker queue."""
 
-    def enqueue(self, key: str, project_id: int, iid: int, head: str, *, retry_failed: bool = True) -> bool:
+    def enqueue(
+        self,
+        key: str,
+        project_id: int,
+        iid: int,
+        head: str,
+        *,
+        retry_failed: bool = True,
+    ) -> bool:
         """Queue a delivery and optionally allow an earlier failure to be retried."""
         ...
 

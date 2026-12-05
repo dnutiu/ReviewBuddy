@@ -28,7 +28,9 @@ def test_partial_gitlab_diff_refs_are_pending(gitlab_gateway, merge_request, ref
 
 
 @pytest.mark.parametrize(("field", "value"), [("iid", 4), ("target_project_id", 84)])
-def test_gateway_rejects_a_mismatched_merge_request(gitlab_gateway, merge_request, field, value):
+def test_gateway_rejects_a_mismatched_merge_request(
+    gitlab_gateway, merge_request, field, value
+):
     body = {**asdict(merge_request), field: value}
     gateway = gitlab_gateway(lambda request: httpx.Response(200, json=body))
 
@@ -53,10 +55,17 @@ def test_gateway_stops_for_nonadvancing_or_invalid_pagination(gitlab_gateway, pa
     assert requests[0].headers["PRIVATE-TOKEN"] == "test-pat"
 
 
-@pytest.mark.parametrize(("status", "error"), [
-    (403, MergeRequestUnavailable), (404, MergeRequestUnavailable), (429, RemoteRequestError),
-])
-def test_gateway_distinguishes_unavailable_resources_from_retryable_errors(gitlab_gateway, status, error):
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [
+        (403, MergeRequestUnavailable),
+        (404, MergeRequestUnavailable),
+        (429, RemoteRequestError),
+    ],
+)
+def test_gateway_distinguishes_unavailable_resources_from_retryable_errors(
+    gitlab_gateway, status, error
+):
     gateway = gitlab_gateway(lambda request: httpx.Response(status))
 
     with pytest.raises(error) as failure:
@@ -75,39 +84,79 @@ def test_published_markers_only_count_notes_from_the_service_account(gitlab_gate
         if request.url.path.endswith("/user"):
             return httpx.Response(200, json={"id": 10})
         if request.url.params["page"] == "1":
-            return httpx.Response(200, json=[{"notes": [
-                {"author": {"id": 10}, "body": f"<!-- reviewbuddy:{marker_key}:0 -->"},
-                {"author": {"id": 20}, "body": f"<!-- reviewbuddy:{marker_key}:1 -->"},
-            ]}], headers={"X-Next-Page": "2"})
-        return httpx.Response(200, json=[{"notes": [
-            {"author": {"id": 10}, "body": f"<!-- reviewbuddy:{marker_key}:2 -->"},
-        ]}])
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "notes": [
+                            {
+                                "author": {"id": 10},
+                                "body": f"<!-- reviewbuddy:{marker_key}:0 -->",
+                            },
+                            {
+                                "author": {"id": 20},
+                                "body": f"<!-- reviewbuddy:{marker_key}:1 -->",
+                            },
+                        ]
+                    }
+                ],
+                headers={"X-Next-Page": "2"},
+            )
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "notes": [
+                        {
+                            "author": {"id": 10},
+                            "body": f"<!-- reviewbuddy:{marker_key}:2 -->",
+                        },
+                    ]
+                }
+            ],
+        )
 
     gateway = gitlab_gateway(respond)
     for _ in range(2):
-        assert gateway.published_markers(42, 3) == {f"{marker_key}:0", f"{marker_key}:2"}
+        assert gateway.published_markers(42, 3) == {
+            f"{marker_key}:0",
+            f"{marker_key}:2",
+        }
 
     assert sum(request.url.path.endswith("/user") for request in requests) == 1
 
 
 @pytest.mark.parametrize(("status", "side"), [(201, "old"), (400, "new"), (422, "old")])
-def test_inline_publication_falls_back_when_gitlab_rejects_the_position(gitlab_gateway, refs, status, side):
+def test_inline_publication_falls_back_when_gitlab_rejects_the_position(
+    gitlab_gateway, refs, status, side
+):
     requests = []
 
     def respond(request):
         requests.append(request)
-        return httpx.Response(status if request.url.path.endswith("/discussions") else 201)
+        return httpx.Response(
+            status if request.url.path.endswith("/discussions") else 201
+        )
 
     gateway = gitlab_gateway(respond)
     marker = f"{'a' * 64}:1"
-    gateway.publish(42, 3, Note("Finding", DiffPosition(refs, "old.conf", "new.conf", side, 5)), marker)
+    gateway.publish(
+        42,
+        3,
+        Note("Finding", DiffPosition(refs, "old.conf", "new.conf", side, 5)),
+        marker,
+    )
 
     inline = json.loads(requests[0].content)
     assert requests[0].method == "POST"
     assert requests[0].url.path == "/api/v4/projects/42/merge_requests/3/discussions"
     assert inline["body"] == f"Finding\n\n<!-- reviewbuddy:{marker} -->"
     assert inline["position"] == {
-        "position_type": "text", **asdict(refs), "old_path": "old.conf", "new_path": "new.conf", f"{side}_line": 5,
+        "position_type": "text",
+        **asdict(refs),
+        "old_path": "old.conf",
+        "new_path": "new.conf",
+        f"{side}_line": 5,
     }
     if status == 201:
         assert len(requests) == 1
@@ -115,7 +164,8 @@ def test_inline_publication_falls_back_when_gitlab_rejects_the_position(gitlab_g
         assert len(requests) == 2
         assert requests[1].url.path == "/api/v4/projects/42/merge_requests/3/notes"
         assert json.loads(requests[1].content) == {
-            "body": inline["body"] + "\n\nGitLab could not attach this finding to the diff.",
+            "body": inline["body"]
+            + "\n\nGitLab could not attach this finding to the diff.",
         }
 
 
@@ -128,14 +178,18 @@ def test_inline_publication_does_not_fall_back_on_server_failure(gitlab_gateway,
 
     gateway = gitlab_gateway(respond)
     with pytest.raises(RemoteRequestError) as error:
-        gateway.publish(42, 3, Note("Finding", DiffPosition(refs, "a", "a", "new", 1)), "marker")
+        gateway.publish(
+            42, 3, Note("Finding", DiffPosition(refs, "a", "a", "new", 1)), "marker"
+        )
 
     assert error.value.status_code == 503
     assert len(requests) == 1
 
 
 @pytest.mark.parametrize(("status", "approved"), [(201, True), (409, False)])
-def test_approval_submits_the_exact_reviewed_commit(gitlab_gateway, refs, status, approved):
+def test_approval_submits_the_exact_reviewed_commit(
+    gitlab_gateway, refs, status, approved
+):
     def respond(request):
         assert request.method == "POST"
         assert request.url.path == "/api/v4/projects/42/merge_requests/3/approve"

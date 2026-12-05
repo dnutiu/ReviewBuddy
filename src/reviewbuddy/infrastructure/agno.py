@@ -48,7 +48,9 @@ def build_model(config: ModelConfig, api_key: str) -> Model:
             id=config.id,
             api_key=api_key,
             timeout=config.timeout_seconds,
-            output_config={"effort": config.reasoning_effort} if config.reasoning_effort else None,
+            output_config={"effort": config.reasoning_effort}
+            if config.reasoning_effort
+            else None,
             max_tokens=12000,
             client_params={"max_retries": 0},
         )
@@ -82,8 +84,12 @@ class AgnoReviewEngine:
         self.api_key = api_key
 
     def review(
-        self, project: Project, mr: MergeRequest, source: SourceRevision,
-        patch: Patch, history: list[str],
+        self,
+        project: Project,
+        mr: MergeRequest,
+        source: SourceRevision,
+        patch: Patch,
+        history: list[str],
     ) -> ReviewResult:
         """Ask the agent to analyze the patch and return structured findings.
 
@@ -97,7 +103,11 @@ class AgnoReviewEngine:
             # Agno starts its system message with description and appends instructions and skills.
             description=settings.system_prompt,
             instructions=settings.instructions,
-            skills=Skills(loaders=[LocalSkills(str(Path(__file__).resolve().parents[1] / "skills"))]),
+            skills=Skills(
+                loaders=[
+                    LocalSkills(str(Path(__file__).resolve().parents[1] / "skills"))
+                ]
+            ),
             tools=[source.read_file, source.list_files],
             tool_call_limit=settings.review.max_tool_calls,
             output_schema=ReviewResponse,
@@ -129,11 +139,19 @@ class AgnoReviewEngine:
         try:
             run = agent.run(request)
         except ModelAuthenticationError:
-            raise ReviewFailure("The model provider rejected the review credentials.") from None
+            raise ReviewFailure(
+                "The model provider rejected the review credentials."
+            ) from None
         except ModelProviderError as error:
-            raise ReviewFailure(f"The model provider failed with status {error.status_code}.") from None
-        if run.status != RunStatus.completed or not isinstance(run.content, ReviewResponse):
-            raise ReviewFailure("The review agent did not return a completed structured result.")
+            raise ReviewFailure(
+                f"The model provider failed with status {error.status_code}."
+            ) from None
+        if run.status != RunStatus.completed or not isinstance(
+            run.content, ReviewResponse
+        ):
+            raise ReviewFailure(
+                "The review agent did not return a completed structured result."
+            )
         return ReviewResult(
             run.content.verdict,
             run.content.summary,

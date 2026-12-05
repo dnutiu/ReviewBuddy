@@ -23,4 +23,6 @@ def decode_position(data: dict[str, Any]) -> DiffPosition:
     """Restore a saved inline location, including its side and line number."""
     refs = DiffRefs(data["base_sha"], data["start_sha"], data["head_sha"])
     side = "new" if "new_line" in data else "old"
-    return DiffPosition(refs, data["old_path"], data["new_path"], side, data[f"{side}_line"])
+    return DiffPosition(
+        refs, data["old_path"], data["new_path"], side, data[f"{side}_line"]
+    )

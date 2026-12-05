@@ -25,8 +25,14 @@ def project():
 @pytest.fixture
 def merge_request(project, refs):
     return MergeRequest(
-        iid=3, target_project_id=project.id, state="opened", title="Update config",
-        source_branch="change", target_branch="main", sha=refs.head_sha, diff_refs=refs,
+        iid=3,
+        target_project_id=project.id,
+        state="opened",
+        title="Update config",
+        source_branch="change",
+        target_branch="main",
+        sha=refs.head_sha,
+        diff_refs=refs,
     )
 
 
@@ -51,7 +57,11 @@ def make_settings(monkeypatch, tmp_path):
 
 @pytest.fixture
 def secrets():
-    return Secrets(gitlab_token="test-pat", gitlab_webhook_token="test-hook", openai_api_key="test-key")
+    return Secrets(
+        gitlab_token="test-pat",
+        gitlab_webhook_token="test-hook",
+        openai_api_key="test-key",
+    )
 
 
 @pytest.fixture
@@ -59,10 +69,16 @@ def gitlab_gateway():
     """Create real gateways whose HTTP requests are handled inside the test."""
     client = httpx.Client
     with ExitStack() as stack:
+
         def create(handler, url="https://gitlab.example.test"):
-            with patch.object(httpx, "Client", side_effect=lambda **kwargs: client(
-                **kwargs, transport=httpx.MockTransport(handler),
-            )):
+            with patch.object(
+                httpx,
+                "Client",
+                side_effect=lambda **kwargs: client(
+                    **kwargs,
+                    transport=httpx.MockTransport(handler),
+                ),
+            ):
                 gateway = GitLabGateway(url, "test-pat")
             stack.callback(gateway.close)
             return gateway

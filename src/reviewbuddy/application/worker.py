@@ -31,7 +31,12 @@ def _complete(jobs: ReviewJobRepository, job: Job, reason: str | None) -> None:
         outcome = "failure comment could not be posted"
     logger.warning(
         "Project %s MR !%s at %.12s attempt %s %s. %s",
-        job.project_id, job.iid, job.head, job.attempts, outcome, reason,
+        job.project_id,
+        job.iid,
+        job.head,
+        job.attempts,
+        outcome,
+        reason,
     )
 
 
@@ -66,8 +71,14 @@ def work(
                 try:
                     pending[pool.submit(run_job, job)] = job
                 except Exception as error:
-                    logger.warning("Could not submit a worker task (%s)", type(error).__name__)
-                    _complete(jobs, job, "The review task could not be submitted to a worker process.")
+                    logger.warning(
+                        "Could not submit a worker task (%s)", type(error).__name__
+                    )
+                    _complete(
+                        jobs,
+                        job,
+                        "The review task could not be submitted to a worker process.",
+                    )
                     broken = True
 
             if not pending:
@@ -82,7 +93,9 @@ def work(
                     broken = True
                     reason = "A review worker process exited unexpectedly."
                 except Exception as error:
-                    logger.warning("Could not get a worker result (%s)", type(error).__name__)
+                    logger.warning(
+                        "Could not get a worker result (%s)", type(error).__name__
+                    )
                     reason = "The review worker could not return a result."
                 _complete(jobs, job, reason)
     finally:

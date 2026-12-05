@@ -33,7 +33,9 @@ def _detach_idle_repository(data_dir: Path, project: Path, destination: Path) ->
             match = re.fullmatch(r"mr-([1-9][0-9]*)", path.name)
             if match is None:
                 continue
-            lock_path = merge_request_lock_path(data_dir, cache.name, int(project.name), int(match[1]))
+            lock_path = merge_request_lock_path(
+                data_dir, cache.name, int(project.name), int(match[1])
+            )
             lock_path.parent.mkdir(parents=True, exist_ok=True)
             # Reviews release the project lock during analysis but keep their MR lock.
             with lock_path.open("a") as mr_lock:
@@ -66,7 +68,11 @@ def prune_cached_repositories(
             try:
                 shutil.rmtree(path)
             except OSError as error:
-                logger.warning("Could not remove detached repository %s (%s)", path.name, type(error).__name__)
+                logger.warning(
+                    "Could not remove detached repository %s (%s)",
+                    path.name,
+                    type(error).__name__,
+                )
 
     for project in entries:
         if stop.is_set():
@@ -84,10 +90,18 @@ def prune_cached_repositories(
                 continue
             if _detach_idle_repository(data_dir, project, destination):
                 shutil.rmtree(destination)
-                logger.info("Removed inactive repository cache for project %s", project_id)
+                logger.info(
+                    "Removed inactive repository cache for project %s", project_id
+                )
         except RemoteRequestError as error:
             logger.warning(
-                "GitLab could not check repository %s for recent MRs (HTTP %s)", project_id, error.status_code
+                "GitLab could not check repository %s for recent MRs (HTTP %s)",
+                project_id,
+                error.status_code,
             )
         except (httpx.RequestError, OSError, ValueError) as error:
-            logger.warning("Could not clean repository cache for project %s (%s)", project_id, type(error).__name__)
+            logger.warning(
+                "Could not clean repository cache for project %s (%s)",
+                project_id,
+                type(error).__name__,
+            )

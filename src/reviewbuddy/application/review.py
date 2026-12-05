@@ -6,7 +6,13 @@ import logging
 
 from ..domain.merge_requests import DiffRefs, MergeRequest, Project
 from ..domain.reviews import ReviewResult, evaluate_review
-from .ports import CodeCheckout, MergeRequestGateway, MergeRequestUnavailable, ReviewEngine, ReviewFailure
+from .ports import (
+    CodeCheckout,
+    MergeRequestGateway,
+    MergeRequestUnavailable,
+    ReviewEngine,
+    ReviewFailure,
+)
 from .publication import Note, PublicationPlan, failure_note, plan_publication
 from .repositories import Job, ProjectMemoryRepository, ReviewPlanRepository
 
@@ -20,22 +26,41 @@ class DiffPending(ReviewFailure):
     pass
 
 
-def _review_scope(origin: str, project: Project, mr: MergeRequest, refs: DiffRefs) -> tuple[str, str]:
+def _review_scope(
+    origin: str, project: Project, mr: MergeRequest, refs: DiffRefs
+) -> tuple[str, str]:
     """Build the namespace and key for this exact review."""
     namespace = f"gitlab_{origin}_namespace_{project.namespace_id}"
-    version = (namespace, project.id, mr.iid, mr.target_branch, refs.base_sha, refs.start_sha, refs.head_sha)
+    version = (
+        namespace,
+        project.id,
+        mr.iid,
+        mr.target_branch,
+        refs.base_sha,
+        refs.start_sha,
+        refs.head_sha,
+    )
     return namespace, hashlib.sha256(json.dumps(version).encode()).hexdigest()
 
 
 def report_review_failure(
-    merge_requests: MergeRequestGateway, plans: ReviewPlanRepository, origin: str, job: Job, reason: str
+    merge_requests: MergeRequestGateway,
+    plans: ReviewPlanRepository,
+    origin: str,
+    job: Job,
+    reason: str,
 ) -> None:
     """Post one failure comment if the revision still needs a review.
 
     Check whether the revision is current, already reviewed, or already has
     a failure comment before posting.
     """
-    marker = hashlib.sha256(f"failure:{job.project_id}:{job.iid}:{job.head}".encode()).hexdigest() + ":0"
+    marker = (
+        hashlib.sha256(
+            f"failure:{job.project_id}:{job.iid}:{job.head}".encode()
+        ).hexdigest()
+        + ":0"
+    )
     try:
         mr = merge_requests.merge_request(job.project_id, job.iid)
         if not mr.reviewable or mr.sha != job.head:
@@ -49,9 +74,15 @@ def report_review_failure(
             return
         current = merge_requests.merge_request(job.project_id, job.iid)
         if current.reviewable and current.sha == job.head:
-            merge_requests.publish(job.project_id, job.iid, failure_note(job.head, reason), marker)
+            merge_requests.publish(
+                job.project_id, job.iid, failure_note(job.head, reason), marker
+            )
     except MergeRequestUnavailable:
-        logger.info("Project %s MR !%s is unavailable for a failure comment", job.project_id, job.iid)
+        logger.info(
+            "Project %s MR !%s is unavailable for a failure comment",
+            job.project_id,
+            job.iid,
+        )
 
 
 class ReviewMergeRequest:
@@ -85,7 +116,11 @@ class ReviewMergeRequest:
                 return
             project = self.merge_requests.project(job.project_id)
         except MergeRequestUnavailable:
-            logger.info("Project %s MR !%s is unavailable to the service account", job.project_id, job.iid)
+            logger.info(
+                "Project %s MR !%s is unavailable to the service account",
+                job.project_id,
+                job.iid,
+            )
             return
 
         refs = mr.diff_refs
@@ -107,14 +142,24 @@ class ReviewMergeRequest:
             return
 
         self.memory.record(
-            namespace, project.id, project.path_with_namespace,
+            namespace,
+            project.id,
+            project.path_with_namespace,
             f"MR !{job.iid}, commit {refs.head_sha[:12]}, base {refs.base_sha[:12]}: "
             f"{plan.verdict}, {len(plan.findings)} published findings.",
         )
         self.plans.complete_review(key)
-        logger.info("Reviewed project %s MR !%s at %.12s (%s)", job.project_id, job.iid, job.head, plan.verdict)
+        logger.info(
+            "Reviewed project %s MR !%s at %.12s (%s)",
+            job.project_id,
+            job.iid,
+            job.head,
+            plan.verdict,
+        )
 
-    def _plan(self, project: Project, mr: MergeRequest, refs: DiffRefs, namespace: str) -> PublicationPlan:
+    def _plan(
+        self, project: Project, mr: MergeRequest, refs: DiffRefs, namespace: str
+    ) -> PublicationPlan:
         """Check out the code, review the patch, and prepare the notes."""
         with self.checkout.checkout(project, mr.iid, refs) as source:
             patch = source.patch()
@@ -123,15 +168,24 @@ class ReviewMergeRequest:
                 result = self.engine.review(project, mr, source, patch, history)
             else:
                 result = ReviewResult("incomplete", "", [])
-        return plan_publication(evaluate_review(result, patch, refs), refs, self.auto_approve)
+        return plan_publication(
+            evaluate_review(result, patch, refs), refs, self.auto_approve
+        )
 
-    def _current(self, job: Job, refs: DiffRefs, target_branch: str) -> MergeRequest | None:
+    def _current(
+        self, job: Job, refs: DiffRefs, target_branch: str
+    ) -> MergeRequest | None:
         """Reload the merge request and return it if the reviewed diff is current."""
         current = self.merge_requests.merge_request(job.project_id, job.iid)
         return current if current.matches_revision(refs, target_branch) else None
 
     def _publish(
-        self, job: Job, refs: DiffRefs, target_branch: str, key: str, plan: PublicationPlan
+        self,
+        job: Job,
+        refs: DiffRefs,
+        target_branch: str,
+        key: str,
+        plan: PublicationPlan,
     ) -> bool:
         """Post missing notes and optionally approve the current revision.
 
@@ -158,12 +212,15 @@ class ReviewMergeRequest:
         if plan.approve and self.auto_approve:
             if current.approval_pending:
                 raise DiffPending("GitLab is still preparing the revision for approval")
-            approved = self.merge_requests.approve(job.project_id, job.iid, refs.head_sha)
+            approved = self.merge_requests.approve(
+                job.project_id, job.iid, refs.head_sha
+            )
             if not self._current(job, refs, target_branch):
                 return False
             summary += (
                 "\n\nApproved by ReviewBuddy."
-                if approved else "\n\nGitLab declined the approval. A human can review the approval rules."
+                if approved
+                else "\n\nGitLab declined the approval. A human can review the approval rules."
             )
         self.merge_requests.publish(job.project_id, job.iid, Note(summary), marker)
         return True

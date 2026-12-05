@@ -6,12 +6,17 @@ from reviewbuddy.application.publication import failure_note, plan_publication
 from reviewbuddy.domain.reviews import Finding, ReviewDecision, VerifiedFinding
 
 
-@pytest.mark.parametrize(("verdict", "auto_approve", "expected"), [
-    ("clean", True, True),
-    ("clean", False, False),
-    ("incomplete", True, False),
-])
-def test_publication_allows_approval_only_for_configured_clean_reviews(refs, verdict, auto_approve, expected):
+@pytest.mark.parametrize(
+    ("verdict", "auto_approve", "expected"),
+    [
+        ("clean", True, True),
+        ("clean", False, False),
+        ("incomplete", True, False),
+    ],
+)
+def test_publication_allows_approval_only_for_configured_clean_reviews(
+    refs, verdict, auto_approve, expected
+):
     decision = ReviewDecision(verdict, [], "", [])
 
     assert plan_publication(decision, refs, auto_approve).approve is expected
@@ -33,14 +38,22 @@ def test_summary_escapes_markup_and_reports_the_number_of_omitted_limitations(re
 
 
 def test_file_level_finding_has_no_inline_position_or_approval(refs):
-    finding = Finding("medium", "change.md", "file", 0, "Missing default", "Value may be absent.", "Set the default.")
+    finding = Finding(
+        "medium",
+        "change.md",
+        "file",
+        0,
+        "Missing default",
+        "Value may be absent.",
+        "Set the default.",
+    )
     decision = ReviewDecision("findings", [VerifiedFinding(finding, None)], "", [])
 
     plan = plan_publication(decision, refs, auto_approve=True)
 
     assert not plan.approve
     assert "1 actionable finding" in plan.summary
-    note, = plan.findings
+    (note,) = plan.findings
     assert note.position is None
     assert "**Location** change.md" in note.body.splitlines()
 
@@ -51,4 +64,6 @@ def test_failure_note_collapses_whitespace_escapes_markup_and_limits_the_reason(
     assert note.position is None
     assert f"`{refs.head_sha[:12]}`" in note.body
     expected_prefix = r"**Reason** &lt;retry&gt; \*failed\* "
-    assert note.body.splitlines()[-1] == expected_prefix + "x" * (500 - len("<retry>\n *failed* "))
+    assert note.body.splitlines()[-1] == expected_prefix + "x" * (
+        500 - len("<retry>\n *failed* ")
+    )

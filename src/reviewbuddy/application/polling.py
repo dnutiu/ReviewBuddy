@@ -13,7 +13,10 @@ logger = logging.getLogger(__name__)
 
 
 def poll_once(
-    source: PollingSource, jobs: ReviewJobRepository, project_ids: tuple[int, ...], stop: threading.Event
+    source: PollingSource,
+    jobs: ReviewJobRepository,
+    project_ids: tuple[int, ...],
+    stop: threading.Event,
 ) -> int:
     """Queue each ready diff once, including across polling service restarts."""
     queued = 0
@@ -31,11 +34,23 @@ def poll_once(
                 refs = mr.diff_refs
                 if not mr.reviewable or refs is None or refs.head_sha != mr.sha:
                     continue
-                revision = ("poll", project_id, iid, mr.target_branch, refs.base_sha, refs.start_sha, refs.head_sha)
+                revision = (
+                    "poll",
+                    project_id,
+                    iid,
+                    mr.target_branch,
+                    refs.base_sha,
+                    refs.start_sha,
+                    refs.head_sha,
+                )
                 key = hashlib.sha256(json.dumps(revision).encode()).hexdigest()
-                queued += jobs.enqueue(key, project_id, iid, refs.head_sha, retry_failed=False)
+                queued += jobs.enqueue(
+                    key, project_id, iid, refs.head_sha, retry_failed=False
+                )
         except MergeRequestUnavailable:
-            logger.info("Skipping unavailable project %s during GitLab polling", project_id)
+            logger.info(
+                "Skipping unavailable project %s during GitLab polling", project_id
+            )
     return queued
 
 

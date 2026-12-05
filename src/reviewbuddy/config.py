@@ -5,7 +5,14 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, SecretStr, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveInt,
+    SecretStr,
+    field_validator,
+)
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -39,7 +46,9 @@ class GitLabConfig(Options):
     mode: Literal["webhook", "polling"] = "polling"
     poll_interval_seconds: int = Field(default=60, gt=0)
     poll_project_ids: tuple[PositiveInt, ...] = ()
-    legacy_project_id: int | None = Field(default=None, gt=0, validation_alias="project_id")
+    legacy_project_id: int | None = Field(
+        default=None, gt=0, validation_alias="project_id"
+    )
 
     @field_validator("url")
     @classmethod
@@ -56,7 +65,9 @@ class GitLabConfig(Options):
             or url.path.rstrip("/").endswith("/api/v4")
             or any(char.isspace() for char in value)
         ):
-            raise ValueError("use the GitLab instance HTTPS URL without credentials or /api/v4")
+            raise ValueError(
+                "use the GitLab instance HTTPS URL without credentials or /api/v4"
+            )
         return value.rstrip("/")
 
 
@@ -100,12 +111,20 @@ class Settings(BaseSettings):
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         """Locate the YAML file and give explicit values and the environment precedence."""
         data_dir = Path(os.environ.get("REVIEWBUDDY_DATA_DIR", "data"))
-        config_path = Path(os.environ.get("REVIEWBUDDY_CONFIG", data_dir / "config.yaml"))
+        config_path = Path(
+            os.environ.get("REVIEWBUDDY_CONFIG", data_dir / "config.yaml")
+        )
         if not config_path.is_file():
             if init_settings():
                 return (init_settings, env_settings)
-            raise FileNotFoundError(f"ReviewBuddy configuration missing at {config_path}")
-        return (init_settings, env_settings, YamlConfigSettingsSource(settings_cls, yaml_file=config_path))
+            raise FileNotFoundError(
+                f"ReviewBuddy configuration missing at {config_path}"
+            )
+        return (
+            init_settings,
+            env_settings,
+            YamlConfigSettingsSource(settings_cls, yaml_file=config_path),
+        )
 
 
 class Secrets(BaseSettings):
@@ -120,13 +139,18 @@ class Secrets(BaseSettings):
     google_api_key: SecretStr | None = None
 
     @field_validator(
-        "gitlab_token", "gitlab_webhook_token", "openai_api_key", "anthropic_api_key", "google_api_key",
+        "gitlab_token",
+        "gitlab_webhook_token",
+        "openai_api_key",
+        "anthropic_api_key",
+        "google_api_key",
     )
     @classmethod
     def validate_secret(cls, value: SecretStr | None) -> SecretStr | None:
         """Check that any supplied credential has a value and no whitespace."""
         if value is not None and (
-            not value.get_secret_value() or any(char.isspace() for char in value.get_secret_value())
+            not value.get_secret_value()
+            or any(char.isspace() for char in value.get_secret_value())
         ):
             raise ValueError("secret must be nonempty and contain no whitespace")
         return value
@@ -136,5 +160,7 @@ class Secrets(BaseSettings):
         name = f"{provider}_api_key"
         api_key = getattr(self, name)
         if api_key is None:
-            raise ValueError(f"{name.upper()} is required for model.provider={provider}")
+            raise ValueError(
+                f"{name.upper()} is required for model.provider={provider}"
+            )
         return api_key

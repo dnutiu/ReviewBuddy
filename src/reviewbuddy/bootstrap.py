@@ -42,13 +42,17 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise RuntimeError("ReviewBuddy already has a worker using this data directory") from None
+                raise RuntimeError(
+                    "ReviewBuddy already has a worker using this data directory"
+                ) from None
 
             gitlab_url = settings.gitlab.url
             origin = hashlib.sha256(gitlab_url.encode()).hexdigest()[:20]
             jobs = SqliteReviewRepository(data_dir / f"jobs-{origin}.sqlite3")
             if project_id := settings.gitlab.legacy_project_id:
-                legacy = hashlib.sha256(f"{gitlab_url}/{project_id}".encode()).hexdigest()[:20]
+                legacy = hashlib.sha256(
+                    f"{gitlab_url}/{project_id}".encode()
+                ).hexdigest()[:20]
                 jobs.import_project(data_dir / f"jobs-{legacy}.sqlite3", project_id)
             memory = SqliteProjectMemoryRepository(data_dir / "memory.sqlite3")
 
@@ -63,7 +67,9 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
             )
             capacity = settings.review.max_concurrent_reviews
             make_pool = partial(
-                ProcessPoolExecutor, max_workers=capacity, mp_context=multiprocessing.get_context("spawn")
+                ProcessPoolExecutor,
+                max_workers=capacity,
+                mp_context=multiprocessing.get_context("spawn"),
             )
             stop = threading.Event()
             worker = threading.Thread(
@@ -89,7 +95,13 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
                     "cron",
                     hour=3,
                     minute=0,
-                    args=(data_dir, origin, gitlab, settings.review.repository_retention_days, stop),
+                    args=(
+                        data_dir,
+                        origin,
+                        gitlab,
+                        settings.review.repository_retention_days,
+                        stop,
+                    ),
                     id="repository-cleanup",
                 )
                 if settings.gitlab.mode == "polling":
@@ -114,7 +126,13 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
                 try:
                     if scheduler.running:
                         await asyncio.to_thread(scheduler.shutdown)
-                    await asyncio.gather(*(asyncio.to_thread(thread.join) for thread in threads if thread.ident))
+                    await asyncio.gather(
+                        *(
+                            asyncio.to_thread(thread.join)
+                            for thread in threads
+                            if thread.ident
+                        )
+                    )
                 finally:
                     gitlab.close()
 

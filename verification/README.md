@@ -1,14 +1,16 @@
 # Formal verification
 
-GitLab CI runs the Python unit tests, Python integration tests, Lean proofs,
-and TLA+ checks as four jobs in the same stage. Merge requests, pushes, and
-manual runs trigger the pipeline. An open merge request uses its merge request
-pipeline for subsequent branch pushes.
+GitLab CI runs Ruff's format check and Bandit in parallel. After both pass, it
+runs the Python unit tests, Python integration tests, Lean proofs, and TLA+
+checks in parallel. Merge requests, pushes, and manual runs trigger the pipeline.
+An open merge request uses its merge request pipeline for subsequent branch pushes.
 
 Run the checks locally with Python 3.15 and uv, Elan, and Java 11 or later with
 the [TLC v1.7.4 release JAR](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4).
 
 ```sh
+uv tool run ruff@0.17.6 format --check src tests
+uv tool run bandit@1.9.4 -r src
 uv run --locked pytest
 (cd verification/lean && lean -DwarningAsError=true ReviewPolicy.lean)
 sh verification/tla/check.sh /path/to/tla2tools.jar

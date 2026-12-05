@@ -61,17 +61,25 @@ def run_until(jobs, directory, task, completed, *, max_workers=2, max_per_projec
     """Run the coordinator until the expected result appears, then stop it."""
     stop = threading.Event()
     pool = partial(
-        ProcessPoolExecutor, max_workers=max_workers, mp_context=multiprocessing.get_context("spawn")
+        ProcessPoolExecutor,
+        max_workers=max_workers,
+        mp_context=multiprocessing.get_context("spawn"),
     )
     coordinator = threading.Thread(
         target=work,
         args=(partial(task, directory), jobs, stop),
-        kwargs={"make_pool": pool, "max_workers": max_workers, "max_per_project": max_per_project},
+        kwargs={
+            "make_pool": pool,
+            "max_workers": max_workers,
+            "max_per_project": max_per_project,
+        },
     )
     coordinator.start()
     try:
         deadline = time.monotonic() + 15
-        while coordinator.is_alive() and not completed() and time.monotonic() < deadline:
+        while (
+            coordinator.is_alive() and not completed() and time.monotonic() < deadline
+        ):
             stop.wait(0.03)
         assert completed(), job_states(jobs)
     finally:
@@ -85,12 +93,19 @@ def job_states(jobs):
         return dict(db.execute("SELECT key, state FROM jobs"))
 
 
-def test_pool_runs_different_projects_in_parallel_and_serializes_each_project(jobs, tmp_path, refs):
+def test_pool_runs_different_projects_in_parallel_and_serializes_each_project(
+    jobs, tmp_path, refs
+):
     jobs.enqueue("first", 10, 1, refs.head_sha)
     jobs.enqueue("same-project", 10, 2, refs.head_sha)
     jobs.enqueue("other-project", 20, 1, refs.head_sha)
 
-    run_until(jobs, tmp_path, run_parallel_job, lambda: list(job_states(jobs).values()).count("done") == 3)
+    run_until(
+        jobs,
+        tmp_path,
+        run_parallel_job,
+        lambda: list(job_states(jobs).values()).count("done") == 3,
+    )
 
     first_pid = (tmp_path / "first").read_text()
     other_pid = (tmp_path / "other-project").read_text()
@@ -99,13 +114,19 @@ def test_pool_runs_different_projects_in_parallel_and_serializes_each_project(jo
     assert (tmp_path / "same-project-complete").exists()
 
 
-def test_pool_can_review_five_merge_requests_in_one_project_at_once(jobs, tmp_path, refs):
+def test_pool_can_review_five_merge_requests_in_one_project_at_once(
+    jobs, tmp_path, refs
+):
     for iid in range(1, 6):
         jobs.enqueue(f"mr-{iid}", 10, iid, refs.head_sha)
 
     run_until(
-        jobs, tmp_path, run_five_parallel_jobs, lambda: list(job_states(jobs).values()).count("done") == 5,
-        max_workers=5, max_per_project=5,
+        jobs,
+        tmp_path,
+        run_five_parallel_jobs,
+        lambda: list(job_states(jobs).values()).count("done") == 5,
+        max_workers=5,
+        max_per_project=5,
     )
 
     pids = {(tmp_path / f"mr-{iid}").read_text() for iid in range(1, 6)}
@@ -118,6 +139,13 @@ def test_broken_pool_is_replaced_to_post_the_terminal_failure(jobs, tmp_path, re
     with closing(sqlite3.connect(jobs.path)) as db, db:
         db.execute("UPDATE jobs SET attempts = 5")
 
-    run_until(jobs, tmp_path, run_crashing_job, lambda: job_states(jobs) == {"crash": "failed"})
+    run_until(
+        jobs,
+        tmp_path,
+        run_crashing_job,
+        lambda: job_states(jobs) == {"crash": "failed"},
+    )
 
-    assert (tmp_path / "failure-comment").read_text() == "A review worker process exited unexpectedly."
+    assert (
+        tmp_path / "failure-comment"
+    ).read_text() == "A review worker process exited unexpectedly."

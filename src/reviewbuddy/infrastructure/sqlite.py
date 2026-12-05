@@ -84,7 +84,15 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
                 SELECT key, plan, done FROM legacy.reviews
                 """)
 
-    def enqueue(self, key: str, project_id: int, iid: int, head: str, *, retry_failed: bool = True) -> bool:
+    def enqueue(
+        self,
+        key: str,
+        project_id: int,
+        iid: int,
+        head: str,
+        *,
+        retry_failed: bool = True,
+    ) -> bool:
         """Queue a new delivery and retry a failed delivery when requested."""
         with self._connect() as db:
             row = db.execute(
@@ -142,7 +150,12 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
         with self._connect() as db:
             db.execute(
                 "UPDATE jobs SET state = ?, available_at = ? WHERE project_id = ? AND key = ?",
-                (state, time.time() + (retry_delay_seconds or 0), job.project_id, job.key),
+                (
+                    state,
+                    time.time() + (retry_delay_seconds or 0),
+                    job.project_id,
+                    job.key,
+                ),
             )
 
     def queue_failure_comment(self, job: Job, reason: str) -> None:
@@ -159,12 +172,17 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
     def review(self, key: str) -> StoredReview | None:
         """Load a saved publication plan and rebuild its comment locations."""
         with self._connect() as db:
-            row = db.execute("SELECT plan, done FROM reviews WHERE key = ?", (key,)).fetchone()
+            row = db.execute(
+                "SELECT plan, done FROM reviews WHERE key = ?", (key,)
+            ).fetchone()
         if row is None:
             return None
         data = json.loads(row[0])
         notes = [
-            Note(item["body"], decode_position(item["position"]) if item["position"] else None)
+            Note(
+                item["body"],
+                decode_position(item["position"]) if item["position"] else None,
+            )
             for item in data["findings"]
         ]
         plan = PublicationPlan(notes, data["summary"], data["verdict"], data["approve"])
@@ -174,7 +192,12 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
         """Save the notes and approval decision before publishing them."""
         data = {
             "findings": [
-                {"body": note.body, "position": encode_position(note.position) if note.position else None}
+                {
+                    "body": note.body,
+                    "position": encode_position(note.position)
+                    if note.position
+                    else None,
+                }
                 for note in plan.findings
             ],
             "summary": plan.summary,
@@ -182,7 +205,9 @@ class SqliteReviewRepository(ReviewJobRepository, ReviewPlanRepository):
             "approve": plan.approve,
         }
         with self._connect() as db:
-            db.execute("INSERT INTO reviews (key, plan) VALUES (?, ?)", (key, json.dumps(data)))
+            db.execute(
+                "INSERT INTO reviews (key, plan) VALUES (?, ?)", (key, json.dumps(data))
+            )
 
     def complete_review(self, key: str) -> None:
         """Record that the plan has been fully published."""
@@ -206,7 +231,9 @@ class SqliteProjectMemoryRepository(ProjectMemoryRepository):
                 )
             """)
 
-    def _entity(self, db: sqlite3.Connection, namespace: str, project_id: int) -> EntityMemory:
+    def _entity(
+        self, db: sqlite3.Connection, namespace: str, project_id: int
+    ) -> EntityMemory:
         """Load the project memory record or start an empty one."""
         row = db.execute(
             "SELECT entity FROM project_memory WHERE namespace = ? AND project_id = ?",

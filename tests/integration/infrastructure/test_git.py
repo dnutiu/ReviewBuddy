@@ -14,8 +14,15 @@ from reviewbuddy.infrastructure.git import GitCheckout, GitError, GitRevision, g
 def commit(path: Path, message: str) -> str:
     git(path, "add", "--all")
     git(
-        path, "-c", "user.name=ReviewBuddy Test", "-c", "user.email=test@example.test",
-        "commit", "--no-gpg-sign", "-m", message,
+        path,
+        "-c",
+        "user.name=ReviewBuddy Test",
+        "-c",
+        "user.email=test@example.test",
+        "commit",
+        "--no-gpg-sign",
+        "-m",
+        message,
     )
     return git(path, "rev-parse", "HEAD").decode().strip()
 
@@ -74,7 +81,9 @@ def test_git_diff_reports_a_patch_that_exceeds_the_byte_budget(repository):
 
     patch = GitRevision(path, refs, ReviewConfig(max_patch_bytes=2000)).patch()
 
-    assert "Patch unavailable within the review limits for large.txt." in patch.limitations
+    assert (
+        "Patch unavailable within the review limits for large.txt." in patch.limitations
+    )
     large = next(file for file in patch.files if file.new_path == "large.txt")
     assert large.patch == ""
     assert large.additions == set()
@@ -88,9 +97,15 @@ def test_source_reads_the_requested_commit_and_only_regular_text_files(repositor
 
     assert source.read_file("original.txt", "base", 8, 2) == "8: line 08\n9: line 09"
     assert source.read_file("renamed.txt", "head", 8, 1) == "8: changed line 08"
-    assert source.read_file("original.txt", "head", 1, 1) == "No tracked file at that path in this revision."
+    assert (
+        source.read_file("original.txt", "head", 1, 1)
+        == "No tracked file at that path in this revision."
+    )
     assert source.read_file("image.bin", "head", 1, 1) == "This file is binary."
-    assert source.read_file("link", "head", 1, 1) == "This path is unavailable as a regular tracked file."
+    assert (
+        source.read_file("link", "head", 1, 1)
+        == "This path is unavailable as a regular tracked file."
+    )
     assert source.list_files("docs/") == "docs/notes.txt"
     assert source.list_files("docs/", offset=1) == "No matching paths."
 
@@ -98,21 +113,36 @@ def test_source_reads_the_requested_commit_and_only_regular_text_files(repositor
 @pytest.fixture
 def local_checkout(tmp_path, repository, merge_request, monkeypatch):
     remote, refs = repository
-    git(remote, "update-ref", f"refs/merge-requests/{merge_request.iid}/head", refs.head_sha)
+    git(
+        remote,
+        "update-ref",
+        f"refs/merge-requests/{merge_request.iid}/head",
+        refs.head_sha,
+    )
 
     def local_remote(cwd: Path, *args: str, **kwargs):
         # Substitute the local repository only for the two network operations.
         if args[0] in {"clone", "fetch"}:
-            command = (str(remote) if arg.endswith("/org/project.git") else arg for arg in args)
+            command = (
+                str(remote) if arg.endswith("/org/project.git") else arg for arg in args
+            )
             return git(cwd, "-c", "protocol.file.allow=always", *command, **kwargs)
         return git(cwd, *args, **kwargs)
 
     monkeypatch.setattr(adapter, "git", local_remote)
-    checkout = GitCheckout(tmp_path / "cache", "test-origin", "https://gitlab.example.test", "fake", ReviewConfig())
+    checkout = GitCheckout(
+        tmp_path / "cache",
+        "test-origin",
+        "https://gitlab.example.test",
+        "fake",
+        ReviewConfig(),
+    )
     return checkout, refs
 
 
-def test_checkout_removes_worktree_even_if_review_fails(local_checkout, project, merge_request):
+def test_checkout_removes_worktree_even_if_review_fails(
+    local_checkout, project, merge_request
+):
     checkout, refs = local_checkout
 
     with pytest.raises(RuntimeError, match="Review interrupted"):
@@ -122,16 +152,24 @@ def test_checkout_removes_worktree_even_if_review_fails(local_checkout, project,
             raise RuntimeError("Review interrupted")
 
     assert not path.exists()
-    assert str(path).encode() not in git(checkout.cache / str(project.id), "worktree", "list", "--porcelain")
+    assert str(path).encode() not in git(
+        checkout.cache / str(project.id), "worktree", "list", "--porcelain"
+    )
     with checkout.checkout(project, merge_request.iid, refs) as source:
         assert source.read_file("renamed.txt", "head", 8, 1) == "8: changed line 08"
 
 
-def test_checkout_rejects_an_mr_ref_that_has_moved(local_checkout, project, merge_request):
+def test_checkout_rejects_an_mr_ref_that_has_moved(
+    local_checkout, project, merge_request
+):
     checkout, refs = local_checkout
 
     with pytest.raises(GitError, match="merge request ref moved"):
-        with checkout.checkout(project, merge_request.iid, replace(refs, head_sha=refs.base_sha)):
+        with checkout.checkout(
+            project, merge_request.iid, replace(refs, head_sha=refs.base_sha)
+        ):
             pytest.fail("A worktree was opened for the wrong commit")
 
-    assert not (checkout.cache / "worktrees" / str(project.id) / f"mr-{merge_request.iid}").exists()
+    assert not (
+        checkout.cache / "worktrees" / str(project.id) / f"mr-{merge_request.iid}"
+    ).exists()

@@ -51,21 +51,28 @@ class ReviewTask:
         except Exception as error:
             logger.warning(
                 "Project %s MR !%s at %.12s hit an unexpected error (%s)",
-                job.project_id, job.iid, job.head, type(error).__name__,
+                job.project_id,
+                job.iid,
+                job.head,
+                type(error).__name__,
             )
             return "The review worker encountered an unexpected error. See the ReviewBuddy logs."
         return None
 
     def _run(self, job: Job) -> None:
         """Take the merge request lock before processing the job."""
-        lock_path = merge_request_lock_path(self.data_dir, self.origin, job.project_id, job.iid)
+        lock_path = merge_request_lock_path(
+            self.data_dir, self.origin, job.project_id, job.iid
+        )
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with lock_path.open("a") as lock:
             try:
                 # A child can outlive a coordinator that was killed abruptly.
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise ReviewFailure("Another worker is still reviewing this merge request.") from None
+                raise ReviewFailure(
+                    "Another worker is still reviewing this merge request."
+                ) from None
             self._review_or_comment(job)
 
     def _review_or_comment(self, job: Job) -> None:
@@ -76,12 +83,18 @@ class ReviewTask:
         gitlab = GitLabGateway(url, token)
         try:
             if job.failure_reason is not None:
-                report_review_failure(gitlab, self.plans, self.origin, job, job.failure_reason)
+                report_review_failure(
+                    gitlab, self.plans, self.origin, job, job.failure_reason
+                )
                 return
             ReviewMergeRequest(
                 merge_requests=gitlab,
-                checkout=GitCheckout(self.data_dir / "repositories", self.origin, url, token, config),
-                engine=AgnoReviewEngine(self.settings, self.model_api_key.get_secret_value()),
+                checkout=GitCheckout(
+                    self.data_dir / "repositories", self.origin, url, token, config
+                ),
+                engine=AgnoReviewEngine(
+                    self.settings, self.model_api_key.get_secret_value()
+                ),
                 plans=self.plans,
                 memory=self.memory,
                 origin=self.origin,

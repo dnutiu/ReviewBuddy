@@ -15,16 +15,28 @@ from agno.run.base import RunStatus
 from reviewbuddy.application.ports import ReviewFailure, SourceRevision
 from reviewbuddy.config import ModelConfig
 from reviewbuddy.domain.reviews import FileDiff, Finding, Patch, ReviewResult
-from reviewbuddy.infrastructure.agno import AgnoReviewEngine, FindingResponse, ReviewResponse, build_model
+from reviewbuddy.infrastructure.agno import (
+    AgnoReviewEngine,
+    FindingResponse,
+    ReviewResponse,
+    build_model,
+)
 
 
-@pytest.mark.parametrize(("provider", "model_id", "model_class", "effort_field", "effort"), [
-    ("openai", "gpt-6-luna", OpenAIResponses, "reasoning_effort", "medium"),
-    ("anthropic", "claude-opus-5-5", Claude, "output_config", {"effort": "medium"}),
-    ("google", "gemini-4-neon", Gemini, "thinking_level", "medium"),
-])
-def test_model_factory_applies_provider_settings(provider, model_id, model_class, effort_field, effort):
-    config = ModelConfig(provider=provider, id=model_id, reasoning_effort="medium", timeout_seconds=45)
+@pytest.mark.parametrize(
+    ("provider", "model_id", "model_class", "effort_field", "effort"),
+    [
+        ("openai", "gpt-6-luna", OpenAIResponses, "reasoning_effort", "medium"),
+        ("anthropic", "claude-opus-5-5", Claude, "output_config", {"effort": "medium"}),
+        ("google", "gemini-4-neon", Gemini, "thinking_level", "medium"),
+    ],
+)
+def test_model_factory_applies_provider_settings(
+    provider, model_id, model_class, effort_field, effort
+):
+    config = ModelConfig(
+        provider=provider, id=model_id, reasoning_effort="medium", timeout_seconds=45
+    )
 
     model = build_model(config, "fake-key")
 
@@ -50,19 +62,37 @@ def source(refs):
 
 
 def test_engine_sends_bounded_review_context_and_converts_structured_findings(
-    agent, make_settings, project, merge_request, refs, source,
+    agent,
+    make_settings,
+    project,
+    merge_request,
+    refs,
+    source,
 ):
     settings = make_settings(review={"max_tool_calls": 5})
     engine = AgnoReviewEngine(settings, "fake-key")
-    finding = Finding("high", "new.txt", "new", 1, "Missing default", "Value may be absent.", "Set the default.")
+    finding = Finding(
+        "high",
+        "new.txt",
+        "new",
+        1,
+        "Missing default",
+        "Value may be absent.",
+        "Set the default.",
+    )
     agent.return_value.run.return_value = SimpleNamespace(
         status=RunStatus.completed,
         content=ReviewResponse(
-            verdict="findings", summary="One finding", findings=[FindingResponse(**asdict(finding))],
+            verdict="findings",
+            summary="One finding",
+            findings=[FindingResponse(**asdict(finding))],
         ),
     )
     merge_request = replace(merge_request, title="t" * 510, description="d" * 6010)
-    patch = Patch([FileDiff("old.txt", "new.txt", "@@ -0,0 +1 @@\n+value")], ["Binary file omitted."])
+    patch = Patch(
+        [FileDiff("old.txt", "new.txt", "@@ -0,0 +1 @@\n+value")],
+        ["Binary file omitted."],
+    )
 
     result = engine.review(project, merge_request, source, patch, ["Previous outcome"])
 
@@ -79,32 +109,66 @@ def test_engine_sends_bounded_review_context_and_converts_structured_findings(
     assert context["review_limitations"] == patch.limitations
     assert context["title"] == "t" * 500
     assert context["description"] == "d" * 6000
-    assert context["files"] == [{"old_path": "old.txt", "new_path": "new.txt", "patch": patch.files[0].patch}]
+    assert context["files"] == [
+        {"old_path": "old.txt", "new_path": "new.txt", "patch": patch.files[0].patch}
+    ]
 
 
-@pytest.mark.parametrize(("status", "content"), [
-    (RunStatus.cancelled, ReviewResponse(verdict="clean", summary="", findings=[])),
-    (RunStatus.completed, "Unstructured response"),
-])
+@pytest.mark.parametrize(
+    ("status", "content"),
+    [
+        (RunStatus.cancelled, ReviewResponse(verdict="clean", summary="", findings=[])),
+        (RunStatus.completed, "Unstructured response"),
+    ],
+)
 def test_engine_requires_a_completed_structured_result(
-    agent, make_settings, project, merge_request, source, status, content,
+    agent,
+    make_settings,
+    project,
+    merge_request,
+    source,
+    status,
+    content,
 ):
-    agent.return_value.run.return_value = SimpleNamespace(status=status, content=content)
+    agent.return_value.run.return_value = SimpleNamespace(
+        status=status, content=content
+    )
 
-    with pytest.raises(ReviewFailure, match="did not return a completed structured result"):
-        AgnoReviewEngine(make_settings(), "fake-key").review(project, merge_request, source, Patch(), [])
+    with pytest.raises(
+        ReviewFailure, match="did not return a completed structured result"
+    ):
+        AgnoReviewEngine(make_settings(), "fake-key").review(
+            project, merge_request, source, Patch(), []
+        )
 
 
-@pytest.mark.parametrize(("provider_error", "message"), [
-    (ModelAuthenticationError("Provider details"), "The model provider rejected the review credentials."),
-    (ModelProviderError("Provider details", status_code=429), "The model provider failed with status 429."),
-])
+@pytest.mark.parametrize(
+    ("provider_error", "message"),
+    [
+        (
+            ModelAuthenticationError("Provider details"),
+            "The model provider rejected the review credentials.",
+        ),
+        (
+            ModelProviderError("Provider details", status_code=429),
+            "The model provider failed with status 429.",
+        ),
+    ],
+)
 def test_engine_reports_provider_errors_without_copying_provider_details(
-    agent, make_settings, project, merge_request, source, provider_error, message,
+    agent,
+    make_settings,
+    project,
+    merge_request,
+    source,
+    provider_error,
+    message,
 ):
     agent.return_value.run.side_effect = provider_error
 
     with pytest.raises(ReviewFailure) as error:
-        AgnoReviewEngine(make_settings(), "fake-key").review(project, merge_request, source, Patch(), [])
+        AgnoReviewEngine(make_settings(), "fake-key").review(
+            project, merge_request, source, Patch(), []
+        )
 
     assert str(error.value) == message

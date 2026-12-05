@@ -52,7 +52,9 @@ class _MergeRequestResponse(_MergeRequestListing):
     @classmethod
     def handle_pending_refs(cls, value: Any) -> Any:
         """Treat missing or partially populated diff commits as pending."""
-        if isinstance(value, dict) and any(value.get(key) is None for key in ("base_sha", "start_sha", "head_sha")):
+        if isinstance(value, dict) and any(
+            value.get(key) is None for key in ("base_sha", "start_sha", "head_sha")
+        ):
             return None
         return value or None
 
@@ -70,7 +72,8 @@ class _MergeRequestResponse(_MergeRequestListing):
             draft=self.draft or self.work_in_progress,
             sha=self.sha,
             diff_refs=refs,
-            approval_pending=self.detailed_merge_status in {"checking", "approvals_syncing", "preparing"},
+            approval_pending=self.detailed_merge_status
+            in {"checking", "approvals_syncing", "preparing"},
         )
 
 
@@ -138,7 +141,9 @@ class GitLabGateway:
 
     def merge_request(self, project_id: int, iid: int) -> MergeRequest:
         """Read the requested merge request and its current revision."""
-        mr = _MergeRequestResponse.model_validate(self._get(self._mr_path(project_id, iid)))
+        mr = _MergeRequestResponse.model_validate(
+            self._get(self._mr_path(project_id, iid))
+        )
         if mr.iid != iid or mr.target_project_id != project_id:
             raise ValueError("GitLab returned an unexpected merge request")
         return mr.to_domain()
@@ -147,26 +152,34 @@ class GitLabGateway:
         """Read a paginated list while keeping all requests on the configured host."""
         page = "1"
         while page:
-            response = self.client.get(path, params={"per_page": 100, "page": page, **filters})
+            response = self.client.get(
+                path, params={"per_page": 100, "page": page, **filters}
+            )
             self._check_status(response)
             yield from response.json()
             next_page = response.headers.get("X-Next-Page", "")
             if not next_page and "next" in response.links:
                 # GitLab.com can omit X-* pagination headers. Keep requests on the configured origin.
-                next_page = httpx.URL(response.links["next"]["url"]).params.get("page", "")
+                next_page = httpx.URL(response.links["next"]["url"]).params.get(
+                    "page", ""
+                )
             if next_page and (not next_page.isdecimal() or int(next_page) <= int(page)):
                 raise ValueError("Invalid GitLab pagination response")
             page = next_page
 
     def member_project_ids(self) -> Iterator[int]:
         """List active projects where the service account has membership."""
-        for project in self._pages("projects", membership="true", archived="false", simple="true"):
+        for project in self._pages(
+            "projects", membership="true", archived="false", simple="true"
+        ):
             yield _ProjectListing.model_validate(project).id
 
     def open_merge_request_iids(self, project_id: int) -> Iterator[int]:
         """List open, non-draft merge requests for the selected project."""
         try:
-            for entry in self._pages(f"projects/{project_id}/merge_requests", state="opened", scope="all"):
+            for entry in self._pages(
+                f"projects/{project_id}/merge_requests", state="opened", scope="all"
+            ):
                 mr = _MergeRequestListing.model_validate(entry)
                 if mr.state == "opened" and not (mr.draft or mr.work_in_progress):
                     yield mr.iid
@@ -179,7 +192,12 @@ class GitLabGateway:
         """Check whether GitLab has a merge request created at or after the cutoff."""
         response = self.client.get(
             f"projects/{project_id}/merge_requests",
-            params={"scope": "all", "state": "all", "created_after": since.isoformat(), "per_page": 1},
+            params={
+                "scope": "all",
+                "state": "all",
+                "created_after": since.isoformat(),
+                "per_page": 1,
+            },
         )
         self._check_status(response)
         entries = response.json()
@@ -193,7 +211,9 @@ class GitLabGateway:
             self.user_id = int(self._get("user")["id"])
         return {
             match.group(1)
-            for discussion in self._pages(f"{self._mr_path(project_id, iid)}/discussions")
+            for discussion in self._pages(
+                f"{self._mr_path(project_id, iid)}/discussions"
+            )
             for note in discussion["notes"]
             if note["author"]["id"] == self.user_id
             for match in MARKER.finditer(note["body"])
@@ -209,7 +229,8 @@ class GitLabGateway:
         body = f"{note.body}\n\n<!-- reviewbuddy:{marker} -->"
         if note.position:
             response = self.client.post(
-                f"{path}/discussions", json={"body": body, "position": encode_position(note.position)}
+                f"{path}/discussions",
+                json={"body": body, "position": encode_position(note.position)},
             )
             if response.status_code not in {400, 422}:
                 self._check_status(response)
@@ -220,7 +241,9 @@ class GitLabGateway:
 
     def approve(self, project_id: int, iid: int, head: str) -> bool:
         """Request approval for the reviewed commit and report whether it was accepted."""
-        response = self.client.post(f"{self._mr_path(project_id, iid)}/approve", json={"sha": head})
+        response = self.client.post(
+            f"{self._mr_path(project_id, iid)}/approve", json={"sha": head}
+        )
         if response.status_code in {400, 401, 403, 404, 405, 409, 422}:
             return False
         self._check_status(response)
