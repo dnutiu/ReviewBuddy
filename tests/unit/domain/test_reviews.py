@@ -233,9 +233,7 @@ def test_split_patch_subsplits_single_oversized_hunk_preserving_line_numbers():
     patch_text = (
         "diff --git a/big.py b/big.py\n"
         "new file mode 100644\n"
-        "@@ -0,0 +1,40 @@\n"
-        + "\n".join(lines)
-        + "\n"
+        "@@ -0,0 +1,40 @@\n" + "\n".join(lines) + "\n"
     )
     big_file = FileDiff("big.py", "big.py", patch_text, set(range(1, 41)), set())
 

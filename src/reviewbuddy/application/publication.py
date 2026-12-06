@@ -80,7 +80,7 @@ def _unescape_safe_text(value: str) -> str:
     return html.unescape(_SAFE_ESCAPED.sub(r"\1", value))
 
 
-def open_thread_from_note(note: "OpenReviewNote") -> OpenThread | None:
+def open_thread_from_note(note: OpenReviewNote) -> OpenThread | None:
     """Parse an unresolved, resolvable ReviewBuddy finding note into an OpenThread."""
     if not note.resolvable or not note.discussion_id:
         return None

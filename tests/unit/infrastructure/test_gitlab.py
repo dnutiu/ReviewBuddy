@@ -252,7 +252,9 @@ def test_inline_publication_falls_back_when_gitlab_rejects_the_position(
     marker = f"{'a' * 64}:1"
     suggestion = "````suggestion:-0+0\ncode\n````" if side == "new" else None
     position = DiffPosition(refs, "old.conf", "new.conf", side, 5)
-    gateway.publish(42, 3, Note("Finding", position, suggestion, resolvable=True), marker)
+    gateway.publish(
+        42, 3, Note("Finding", position, suggestion, resolvable=True), marker
+    )
 
     inline = json.loads(requests[0].content)
     assert requests[0].method == "POST"
@@ -275,7 +277,9 @@ def test_inline_publication_falls_back_when_gitlab_rejects_the_position(
         assert len(requests) == 1
     else:
         assert len(requests) == 2
-        assert requests[1].url.path == "/api/v4/projects/42/merge_requests/3/discussions"
+        assert (
+            requests[1].url.path == "/api/v4/projects/42/merge_requests/3/discussions"
+        )
         assert json.loads(requests[1].content) == {
             "body": expected_body
             + "\n\nGitLab could not attach this finding to the diff.",

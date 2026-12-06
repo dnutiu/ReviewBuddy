@@ -114,10 +114,7 @@ def test_source_reads_the_requested_commit_and_only_regular_text_files(repositor
     assert "-line 08" in hunk_view
     assert "+changed line 08" in hunk_view
     assert source.read_patch("original.txt", start_hunk=1, hunk_count=5) == hunk_view
-    assert (
-        source.read_patch("docs")
-        == "No diff found for that path in this revision."
-    )
+    assert source.read_patch("docs") == "No diff found for that path in this revision."
     assert (
         source.read_patch("renamed.txt", start_hunk=2)
         == "The requested hunk is outside the patch (1 hunks total)."

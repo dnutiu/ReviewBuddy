@@ -184,7 +184,9 @@ def _split_oversized_hunk(
         nonlocal sub_old_start, sub_new_start, sub_old_count, sub_new_count, sub_bytes
         if not sub_lines:
             return
-        sub_header = f"@@ -{sub_old_start},{sub_old_count} +{sub_new_start},{sub_new_count} @@"
+        sub_header = (
+            f"@@ -{sub_old_start},{sub_old_count} +{sub_new_start},{sub_new_count} @@"
+        )
         body = "\n".join(sub_lines)
         if final and trailing_newline:
             body += "\n"

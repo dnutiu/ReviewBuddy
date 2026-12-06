@@ -788,7 +788,10 @@ def test_resuming_saved_multipart_findings_plan_still_resolves_fixed_threads(
         attempts += 1
         if attempts == 1:
             raise TimeoutError("Transient resolve timeout")
-        if discussion_id == "disc-fixed" and fixed_note in gateway.open_review_notes.return_value:
+        if (
+            discussion_id == "disc-fixed"
+            and fixed_note in gateway.open_review_notes.return_value
+        ):
             gateway.open_review_notes.return_value.remove(fixed_note)
         return True
 
@@ -950,9 +953,7 @@ def test_replied_thread_is_not_implicitly_resolved_without_explicit_confirmation
     gateway.approve.assert_not_called()
 
 
-def test_multipart_review_scopes_open_threads_per_part(
-    reviewer, gateway, source, job
-):
+def test_multipart_review_scopes_open_threads_per_part(reviewer, gateway, source, job):
     reviewer.part_bytes = 2_000
     file_a = FileDiff("a.py", "a.py", "@@ -1 +1 @@\n+" + "a" * 1600, {1}, set())
     file_b = FileDiff("b.py", "b.py", "@@ -1 +1 @@\n+" + "b" * 1600, {1}, set())
@@ -980,10 +981,15 @@ def test_multipart_review_scopes_open_threads_per_part(
     def review_side_effect(
         project, mr, src, part_patch, history, *, part_context=None, open_threads=None
     ):
-        seen_threads[part_context.index] = [t.discussion_id for t in (open_threads or [])]
+        seen_threads[part_context.index] = [
+            t.discussion_id for t in (open_threads or [])
+        ]
         if part_context.index == 1:
             return ReviewResult(
-                "clean", "Part 1 clean.", [], resolved_thread_ids=["disc-a", "disc-reverted"]
+                "clean",
+                "Part 1 clean.",
+                [],
+                resolved_thread_ids=["disc-a", "disc-reverted"],
             )
         return ReviewResult(
             "clean", "Part 2 clean.", [], still_open_thread_ids=["disc-b"]

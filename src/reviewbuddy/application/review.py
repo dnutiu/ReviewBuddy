@@ -341,9 +341,7 @@ class ReviewMergeRequest:
                 2_000,
                 self.part_bytes - min(metadata_bytes, self.part_bytes // 2),
             )
-            parts = split_patch(
-                patch, effective_part_bytes, max_parts=MAX_REVIEW_PARTS
-            )
+            parts = split_patch(patch, effective_part_bytes, max_parts=MAX_REVIEW_PARTS)
             if parts is None:
                 raise ReviewFailure(
                     f"Diff too large for review (exceeds {MAX_REVIEW_PARTS} parts).",
