@@ -110,7 +110,14 @@ def test_source_reads_the_requested_commit_and_only_regular_text_files(repositor
     assert source.list_files("docs/", offset=1) == "No matching paths."
     hunk_view = source.read_patch("renamed.txt", start_hunk=1, hunk_count=5)
     assert "[Hunks 1-1 of 1]" in hunk_view
+    assert "rename from original.txt" in hunk_view
+    assert "-line 08" in hunk_view
     assert "+changed line 08" in hunk_view
+    assert source.read_patch("original.txt", start_hunk=1, hunk_count=5) == hunk_view
+    assert (
+        source.read_patch("docs")
+        == "No diff found for that path in this revision."
+    )
     assert (
         source.read_patch("renamed.txt", start_hunk=2)
         == "The requested hunk is outside the patch (1 hunks total)."
@@ -137,6 +144,22 @@ def test_git_diff_with_per_file_cap_skips_only_oversized_file(repository):
     assert files["huge.txt"].patch == ""
     assert "+small change" in files["z_small.txt"].patch
     assert "+changed line 08" in files["renamed.txt"].patch
+
+
+def test_git_diff_stops_early_when_cumulative_bytes_exceed_max_total_bytes(repository):
+    path, refs = repository
+    for index in range(5):
+        (path / f"file_{index}.txt").write_text("X" * 1000 + "\n")
+    refs = replace(refs, head_sha=commit(path, "Several large files"))
+
+    patch = GitRevision(path, refs, ReviewConfig()).patch(
+        max_file_bytes=2000, max_total_bytes=1500
+    )
+
+    non_empty = [file for file in patch.files if file.patch]
+    assert sum(len(file.patch.encode("utf-8")) for file in non_empty) > 1500
+    assert "file_2.txt" not in {file.new_path for file in patch.files}
+    assert "file_4.txt" not in {file.new_path for file in patch.files}
 
 
 @pytest.fixture

@@ -254,6 +254,38 @@ class GitRevision:
         self.path = path
         self.refs = refs
         self.config = config
+        self._changed_paths: dict[str, tuple[str, str]] | None = None
+
+    def _changed_file_paths(self) -> dict[str, tuple[str, str]]:
+        """Map each changed file's old and new path to its (old_path, new_path) pair."""
+        if self._changed_paths is not None:
+            return self._changed_paths
+        options = ("--find-renames", "--no-ext-diff", "--no-textconv")
+        raw = git(
+            self.path,
+            "diff",
+            "--raw",
+            "-z",
+            *options,
+            self.refs.base_sha,
+            self.refs.head_sha,
+            "--",
+        )
+        mapping: dict[str, tuple[str, str]] = {}
+        fields = iter(raw.rstrip(b"\0").split(b"\0")) if raw else iter(())
+        for entry in fields:
+            _, _, _, _, status = entry.decode("ascii").split()
+            raw_old = next(fields)
+            raw_new = next(fields) if status.startswith(("R", "C")) else raw_old
+            try:
+                old_path = raw_old.decode()
+                new_path = raw_new.decode()
+            except UnicodeDecodeError:
+                continue
+            mapping[new_path] = (old_path, new_path)
+            mapping.setdefault(old_path, (old_path, new_path))
+        self._changed_paths = mapping
+        return mapping
 
     def patch(
         self,
@@ -261,12 +293,14 @@ class GitRevision:
         max_files: int | None = None,
         max_patch_bytes: int | None = None,
         max_file_bytes: int | None = None,
+        max_total_bytes: int | None = None,
     ) -> Patch:
         """Read changed files and their diffs within the review limits.
 
         When max_file_bytes is supplied, each individual file diff is capped at
         that size without a shared total byte cap so the caller can split large
-        merge requests into multiple review parts.
+        merge requests into multiple review parts. When max_total_bytes is also
+        supplied, collection stops early once cumulative patch bytes exceed it.
         """
         patch = Patch()
         revs = (self.refs.base_sha, self.refs.head_sha)
@@ -293,7 +327,10 @@ class GitRevision:
                 else max_patch_bytes
             )
         )
+        total_bytes = 0
         for index, entry in enumerate(fields):
+            if max_total_bytes is not None and total_bytes > max_total_bytes:
+                break
             if file_limit is not None and index >= file_limit:
                 patch.limitations.append(
                     "Additional files exceeded the configured file limit."
@@ -352,7 +389,9 @@ class GitRevision:
                         f"Git LFS content is unavailable for {file.new_path}."
                     )
                 else:
-                    _read_hunks(file, data.decode())
+                    text = data.decode()
+                    _read_hunks(file, text)
+                    total_bytes += len(text.encode("utf-8"))
                     if remaining is not None:
                         remaining -= len(data)
             except OutputLimit:
@@ -431,6 +470,15 @@ class GitRevision:
             return "Use a repository-relative tracked file path."
         options = ("--find-renames", "--no-ext-diff", "--no-textconv")
         try:
+            changed = self._changed_file_paths()
+        except GitError:
+            return "This file's patch is unavailable."
+        pair = changed.get(path)
+        if pair is None:
+            return "No diff found for that path in this revision."
+        old_path, new_path = pair
+        paths = [old_path] if old_path == new_path else [old_path, new_path]
+        try:
             data = git(
                 self.path,
                 "diff",
@@ -440,7 +488,7 @@ class GitRevision:
                 self.refs.base_sha,
                 self.refs.head_sha,
                 "--",
-                path,
+                *paths,
                 limit=MAX_FILE_PATCH_BYTES,
             )
         except OutputLimit:
@@ -449,6 +497,8 @@ class GitRevision:
             return "This file's patch is unavailable."
         if not data:
             return "No diff found for that path in this revision."
+        if sum(line.startswith(b"diff --git ") for line in data.split(b"\n")) != 1:
+            return "This file's patch is unavailable."
         if b"\x00" in data or any(
             line.startswith(b"Binary files ") for line in data.split(b"\n")
         ):

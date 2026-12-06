@@ -97,6 +97,7 @@ class SourceRevision(Protocol):
         max_files: int | None = None,
         max_patch_bytes: int | None = None,
         max_file_bytes: int | None = None,
+        max_total_bytes: int | None = None,
     ) -> Patch:
         """Read the changes and report any gaps in the patch."""
         ...

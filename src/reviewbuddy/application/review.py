@@ -136,6 +136,7 @@ class ReviewMergeRequest:
         origin: str,
         auto_approve: bool,
         part_bytes: int = 120_000,
+        max_files: int | None = None,
     ):
         """Store the services and settings used for each review."""
         self.merge_requests = merge_requests
@@ -146,6 +147,7 @@ class ReviewMergeRequest:
         self.origin = origin
         self.auto_approve = auto_approve
         self.part_bytes = part_bytes
+        self.max_files = max_files
 
     def run(self, job: Job) -> None:
         """Process one queued review and remember the outcome after publishing."""
@@ -254,8 +256,24 @@ class ReviewMergeRequest:
         """Check out the revision and review it in one run or multiple bounded parts."""
         started_at = time.monotonic()
         with self.checkout.checkout(project, mr.iid, refs) as source:
-            patch = source.patch(max_file_bytes=MAX_FILE_PATCH_BYTES)
-            parts = split_patch(patch, self.part_bytes, max_parts=MAX_REVIEW_PARTS)
+            patch = source.patch(
+                max_files=self.max_files,
+                max_file_bytes=MAX_FILE_PATCH_BYTES,
+                max_total_bytes=self.part_bytes * MAX_REVIEW_PARTS,
+            )
+            metadata_bytes = sum(
+                len(file.old_path.encode("utf-8"))
+                + len(file.new_path.encode("utf-8"))
+                + 96
+                for file in patch.files
+            )
+            effective_part_bytes = max(
+                2_000,
+                self.part_bytes - min(metadata_bytes, self.part_bytes // 2),
+            )
+            parts = split_patch(
+                patch, effective_part_bytes, max_parts=MAX_REVIEW_PARTS
+            )
             if parts is None:
                 raise ReviewFailure(
                     f"Diff too large for review (exceeds {MAX_REVIEW_PARTS} parts).",
