@@ -13,7 +13,7 @@
     } catch {}
   </script>
   <title>ReviewBuddy — Self-Hosted GitLab Merge Request Reviewer</title>
-  <meta name="description" content="Self-hosted GitLab merge request reviewer powered by Agno. Inspects diffs and source files safely, posts inline threads with Apply suggestion, and supports 10 model providers.">
+  <meta name="description" content="Self-hosted GitLab merge request reviewer powered by Agno. Inspects diffs and source files safely, posts inline threads with Apply suggestion, and supports 11 model providers.">
   <link rel="icon" type="image/png" href="assets/reviewbuddy-logo.png">
   <link rel="stylesheet" href="styles.css">
   <script type="module" src="app.js"></script>
@@ -106,7 +106,7 @@
         <dl class="hero-metrics">
           <div class="metric">
             <dt class="metric-label">Model Providers</dt>
-            <dd class="metric-value">10 Native</dd>
+            <dd class="metric-value">11 Native</dd>
           </div>
           <div class="metric">
             <dt class="metric-label">Project Code Run</dt>
@@ -488,14 +488,14 @@
       </div>
     </section>
 
-    <!-- 10 Providers Preview -->
+    <!-- 11 Providers Preview -->
     <section class="section">
       <div class="container centered-block">
         <div class="section-header centered" data-reveal>
           <p class="eyebrow">Model Agnostic</p>
           <h2 class="section-title">Bring your preferred cloud or local model.</h2>
           <p class="section-lead">
-            Switch between 10 native providers in <code>configuration.yaml</code> or override at
+            Switch between 11 native providers in <code>configuration.yaml</code> or override at
             deploy time with <code>MODEL__PROVIDER</code> and <code>MODEL__ID</code>.
           </p>
         </div>
@@ -504,6 +504,7 @@
           <a class="provider-pill" href="providers.html#openai">OpenAI</a>
           <a class="provider-pill" href="providers.html#anthropic">Anthropic</a>
           <a class="provider-pill" href="providers.html#google">Google Gemini</a>
+          <a class="provider-pill" href="providers.html#google-vertex">Google Vertex AI</a>
           <a class="provider-pill" href="providers.html#deepseek">DeepSeek</a>
           <a class="provider-pill" href="providers.html#ollama">Ollama (Local)</a>
           <a class="provider-pill" href="providers.html#mistral">Mistral</a>

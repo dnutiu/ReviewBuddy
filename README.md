@@ -59,10 +59,10 @@ context window immediately with a `Diff too large` failure comment on the MR.
 Choose a model that supports function calling so ReviewBuddy can read files
 from the merge request.
 
-For OpenAI, Anthropic, Google, DeepSeek, xAI, OpenRouter, and Azure OpenAI,
-`reasoning_effort` can be `low`, `medium`, or `high` when the selected model
-supports that level. Omit it to use the provider's default. Ollama, Mistral,
-and AWS Bedrock use the selected model's reasoning defaults.
+For OpenAI, Anthropic, Google, Google Vertex AI, DeepSeek, xAI, OpenRouter, and
+Azure OpenAI, `reasoning_effort` can be `low`, `medium`, or `high` when the
+selected model supports that level. Omit it to use the provider's default.
+Ollama, Mistral, and AWS Bedrock use the selected model's reasoning defaults.
 
 #### OpenAI
 
@@ -96,6 +96,24 @@ Set `GOOGLE_API_KEY` from a paid Gemini API project to use Gemini 4 Neon.
 ```yaml
 model:
   provider: google
+  id: gemini-4-neon
+  reasoning_effort: medium
+```
+
+#### Google Vertex AI
+
+Set `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` (for example `global` or
+`us-central1`) and authenticate with Google Cloud Application Default
+Credentials (Workload Identity, GCE/GKE metadata, `gcloud auth application-default login`,
+or a mounted service account JSON key referenced by
+`GOOGLE_APPLICATION_CREDENTIALS`). ReviewBuddy routes Gemini models through
+Agno's Vertex AI Gemini adapter and `claude-*` model IDs through Agno's
+Vertex AI Claude adapter.
+[Vertex AI Gemini models](https://cloud.google.com/vertex-ai/generative-ai/docs/models)
+
+```yaml
+model:
+  provider: google-vertex
   id: gemini-4-neon
   reasoning_effort: medium
 ```

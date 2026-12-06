@@ -13,7 +13,7 @@
     } catch {}
   </script>
   <title>Model Providers &amp; Configuration | ReviewBuddy</title>
-  <meta name="description" content="Interactive configuration generator and reference for all 10 ReviewBuddy LLM providers: OpenAI, Anthropic, Google Gemini, DeepSeek, Ollama, Mistral, xAI, AWS Bedrock, OpenRouter, and Azure OpenAI.">
+  <meta name="description" content="Interactive configuration generator and reference for all 11 ReviewBuddy LLM providers: OpenAI, Anthropic, Google Gemini, Google Vertex AI, DeepSeek, Ollama, Mistral, xAI, AWS Bedrock, OpenRouter, and Azure OpenAI.">
   <link rel="icon" type="image/png" href="assets/reviewbuddy-logo.png">
   <link rel="stylesheet" href="styles.css">
   <script type="module" src="app.js"></script>
@@ -75,7 +75,7 @@
     <!-- Hero -->
     <section class="page-hero">
       <div class="container">
-        <p class="eyebrow">10 Native Adapters</p>
+        <p class="eyebrow">11 Native Adapters</p>
         <h1 id="main-content" class="page-title" tabindex="-1">Configure any cloud or local model provider.</h1>
         <p class="section-lead">
           Pick a provider below to generate an exact <code>configuration.yaml</code> and
@@ -106,6 +106,10 @@
                 </button>
                 <button type="button" class="provider-choice" data-provider-choice="google" aria-pressed="false">
                   <span class="provider-choice-name">Google Gemini</span>
+                  <span class="provider-choice-model">gemini-4-neon</span>
+                </button>
+                <button type="button" class="provider-choice" data-provider-choice="google-vertex" aria-pressed="false">
+                  <span class="provider-choice-name">Google Vertex AI</span>
                   <span class="provider-choice-model">gemini-4-neon</span>
                 </button>
                 <button type="button" class="provider-choice" data-provider-choice="deepseek" aria-pressed="false">
@@ -254,7 +258,7 @@ OPENAI_API_KEY=your_openai_api_key</code></pre>
       <div class="container">
         <div class="section-header" data-reveal>
           <p class="eyebrow">Provider Matrix</p>
-          <h2 class="section-title">All 10 supported providers at a glance.</h2>
+          <h2 class="section-title">All 11 supported providers at a glance.</h2>
           <p class="section-lead">
             Every provider below is validated by <code>src/reviewbuddy/config.py</code> and wired through
             native Agno adapters.
@@ -298,6 +302,14 @@ OPENAI_API_KEY=your_openai_api_key</code></pre>
                 <td><code>GOOGLE_API_KEY</code></td>
                 <td><code>low</code> / <code>medium</code> / <code>high</code></td>
                 <td>Use a key from a paid Gemini API project.</td>
+              </tr>
+              <tr>
+                <th scope="row">Google Vertex AI</th>
+                <td><code>google-vertex</code></td>
+                <td><code>gemini-4-neon</code> or <code>claude-opus-5-5</code></td>
+                <td>Google Cloud ADC + <code>GOOGLE_CLOUD_PROJECT</code> + <code>GOOGLE_CLOUD_LOCATION</code></td>
+                <td><code>low</code> / <code>medium</code> / <code>high</code></td>
+                <td>Supports Gemini models and <code>claude-*</code> models on Vertex AI. Optional <code>GOOGLE_APPLICATION_CREDENTIALS</code>.</td>
               </tr>
               <tr>
                 <th scope="row">DeepSeek</th>

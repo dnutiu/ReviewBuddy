@@ -18,9 +18,11 @@ from agno.models.mistral import MistralChat
 from agno.models.ollama import Ollama
 from agno.models.openai import OpenAIResponses
 from agno.models.openrouter import OpenRouter
+from agno.models.vertexai.claude import Claude as VertexClaude
 from agno.models.xai import xAI
 from agno.run.base import RunStatus
 from botocore.exceptions import NoRegionError
+from google.auth.exceptions import DefaultCredentialsError, RefreshError
 
 from reviewbuddy.application.ports import ReviewFailure, SourceRevision
 from reviewbuddy.config import ModelConfig, ModelProvider
@@ -114,6 +116,7 @@ def test_deepseek_defaults_to_384k_output_and_1m_context():
         ("openai", "max_output_tokens"),
         ("anthropic", "max_tokens"),
         ("google", "max_output_tokens"),
+        ("google-vertex", "max_output_tokens"),
         ("deepseek", "max_tokens"),
         ("mistral", "max_tokens"),
         ("xai", "max_completion_tokens"),
@@ -124,6 +127,8 @@ def test_deepseek_defaults_to_384k_output_and_1m_context():
 )
 def test_all_providers_apply_configured_max_output_tokens(provider, attr, monkeypatch):
     monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "example-project")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "global")
     monkeypatch.setattr("reviewbuddy.infrastructure.agno.boto3.client", Mock())
     config = ModelConfig(
         provider=provider,
@@ -151,6 +156,75 @@ def test_mistral_configures_sdk_timeout_in_milliseconds():
     assert sdk_config.security.api_key == "mistral-key"
     assert sdk_config.timeout_ms == 45500
     assert model.supports_native_structured_outputs
+
+
+def test_google_vertex_configures_gemini_with_vertex_project_and_location(monkeypatch):
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "reviewbuddy-prod")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "global")
+    config = ModelConfig(
+        provider="google-vertex",
+        id="gemini-4-neon",
+        reasoning_effort="medium",
+        max_output_tokens=16_000,
+        timeout_seconds=60,
+    )
+
+    model = build_model(config, None)
+
+    assert isinstance(model, Gemini)
+    assert model.id == "gemini-4-neon"
+    assert model.vertexai is True
+    assert model.project_id == "reviewbuddy-prod"
+    assert model.location == "global"
+    assert model.api_key is None
+    assert model.thinking_level == "medium"
+    assert model.max_output_tokens == 16_000
+    assert model.timeout == 60
+    assert model.supports_native_structured_outputs
+
+
+def test_google_vertex_routes_claude_models_to_vertex_claude(monkeypatch):
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "reviewbuddy-prod")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-east5")
+    config = ModelConfig(
+        provider="google-vertex",
+        id="claude-opus-5-5",
+        reasoning_effort="high",
+        max_output_tokens=16_000,
+        timeout_seconds=60,
+    )
+
+    model = build_model(config, None)
+
+    assert isinstance(model, VertexClaude)
+    assert model.id == "claude-opus-5-5"
+    assert model.project_id == "reviewbuddy-prod"
+    assert model.region == "us-east5"
+    assert model.output_config == {"effort": "high"}
+    assert model.max_tokens == 16_000
+    assert model.timeout == 60
+    assert not model.supports_native_structured_outputs
+    client = model.get_client()
+    assert client.project_id == "reviewbuddy-prod"
+    assert client.region == "us-east5"
+    assert client.max_retries == 0
+
+
+@pytest.mark.parametrize(
+    ("project_id", "location"),
+    [("", "global"), ("reviewbuddy-prod", "")],
+)
+def test_google_vertex_reports_missing_project_or_location(
+    monkeypatch, project_id, location
+):
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", project_id)
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", location)
+    config = ModelConfig(provider="google-vertex", id="gemini-4-neon")
+
+    with pytest.raises(ReviewFailure, match="GOOGLE_CLOUD_PROJECT") as error:
+        build_model(config, None)
+
+    assert error.value.retryable is False
 
 
 def test_bedrock_uses_the_sdk_credential_chain_and_sets_client_timeouts(monkeypatch):
@@ -418,6 +492,8 @@ def test_empty_provider_reply_can_recover_on_the_next_attempt(
     monkeypatch,
 ):
     monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "example-project")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "global")
     monkeypatch.setattr("reviewbuddy.infrastructure.agno.boto3.client", Mock())
     settings = make_settings(model={"provider": provider})
     if compatibility:
@@ -469,15 +545,27 @@ def test_engine_accepts_a_complete_fenced_json_reply(
 
 
 @pytest.mark.parametrize(
-    ("provider_error", "message"),
+    ("provider_error", "message", "retryable"),
     [
         (
             ModelAuthenticationError("Provider details"),
             "The model provider rejected the review credentials.",
+            False,
         ),
         (
             ModelProviderError("Provider details", status_code=429),
             "The model provider failed with status 429.",
+            True,
+        ),
+        (
+            DefaultCredentialsError("ADC details"),
+            "The Google Vertex AI client could not load Google Cloud credentials.",
+            False,
+        ),
+        (
+            RefreshError("Token refresh details"),
+            "The Google Vertex AI client could not authenticate with Google Cloud.",
+            True,
         ),
     ],
 )
@@ -489,6 +577,7 @@ def test_engine_reports_provider_errors_without_copying_provider_details(
     source,
     provider_error,
     message,
+    retryable,
 ):
     agent.return_value.run.side_effect = provider_error
 
@@ -498,6 +587,7 @@ def test_engine_reports_provider_errors_without_copying_provider_details(
         )
 
     assert str(error.value) == message
+    assert error.value.retryable is retryable
 
 
 def test_engine_rejects_diff_exceeding_configured_context_and_logs_error(

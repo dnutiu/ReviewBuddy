@@ -42,6 +42,15 @@ def create_app(settings: Settings, secrets: Secrets, data_dir: Path) -> Starlett
         raise ValueError(
             "AZURE_OPENAI_ENDPOINT is required for model.provider=azure-openai"
         )
+    if settings.model.provider == "google-vertex":
+        if not os.getenv("GOOGLE_CLOUD_PROJECT", "").strip():
+            raise ValueError(
+                "GOOGLE_CLOUD_PROJECT is required for model.provider=google-vertex"
+            )
+        if not os.getenv("GOOGLE_CLOUD_LOCATION", "").strip():
+            raise ValueError(
+                "GOOGLE_CLOUD_LOCATION is required for model.provider=google-vertex"
+            )
 
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:

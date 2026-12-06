@@ -437,6 +437,28 @@ const PROVIDERS = {
     envLines: ["GOOGLE_API_KEY=your_google_api_key"],
     note: "Use an API key from a paid Gemini API project to avoid free-tier rate limits during concurrent MR reviews.",
   },
+  "google-vertex": {
+    name: "Google Vertex AI",
+    provider: "google-vertex",
+    defaultId: "gemini-4-neon",
+    supportsReasoning: true,
+    defaultReasoning: "medium",
+    defaultTimeout: 90,
+    defaultContext: "",
+    defaultMaxOutput: "",
+    authBadge: "GCP ADC",
+    docsUrl: "https://cloud.google.com/vertex-ai/generative-ai/docs/models",
+    docsLabel: "Vertex AI model reference",
+    summary:
+      "Run Gemini or Claude (claude-*) models on Google Cloud Vertex AI using Application Default Credentials (Workload Identity, GCE/GKE metadata, or a mounted service account JSON file).",
+    envLines: [
+      "GOOGLE_CLOUD_PROJECT=your-gcp-project-id",
+      "GOOGLE_CLOUD_LOCATION=global",
+      "# Optional when not using Workload Identity or GCE/GKE metadata:",
+      "# GOOGLE_APPLICATION_CREDENTIALS=/etc/reviewbuddy/gcp-credentials.json",
+    ],
+    note: "Gemini models use Agno's Vertex AI Gemini adapter; model IDs starting with claude- route to Agno's Vertex AI Claude adapter.",
+  },
   deepseek: {
     name: "DeepSeek",
     provider: "deepseek",

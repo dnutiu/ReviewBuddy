@@ -26,6 +26,7 @@ ModelProvider = Literal[
     "openai",
     "anthropic",
     "google",
+    "google-vertex",
     "deepseek",
     "ollama",
     "mistral",
@@ -244,7 +245,7 @@ class Secrets(BaseSettings):
 
     def require_model_api_key(self, provider: ModelProvider) -> SecretStr | None:
         """Require an API key only for providers that authenticate with one."""
-        if provider in {"ollama", "aws-bedrock"}:
+        if provider in {"ollama", "aws-bedrock", "google-vertex"}:
             return None
         name = f"{provider.replace('-', '_')}_api_key"
         api_key = getattr(self, name)

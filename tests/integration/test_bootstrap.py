@@ -169,10 +169,12 @@ def test_app_requires_and_passes_only_the_selected_provider_key(
     assert task.model_api_key.get_secret_value() == "selected-key"
 
 
-@pytest.mark.parametrize("provider", ["ollama", "aws-bedrock"])
+@pytest.mark.parametrize("provider", ["ollama", "aws-bedrock", "google-vertex"])
 def test_app_runs_without_a_model_api_key(
     provider, make_settings, tmp_path, monkeypatch
 ):
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "example-project")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "global")
     settings = make_settings(gitlab={"mode": "webhook"}, model={"provider": provider})
     secrets = Secrets(gitlab_token="test-pat", gitlab_webhook_token="test-hook")
     worker = Mock()
@@ -182,6 +184,22 @@ def test_app_runs_without_a_model_api_key(
         pass
 
     assert worker.call_args.args[0].model_api_key is None
+
+
+@pytest.mark.parametrize(
+    "missing_variable", ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"]
+)
+def test_app_requires_vertex_project_and_location(
+    missing_variable, make_settings, tmp_path, monkeypatch
+):
+    settings = make_settings(model={"provider": "google-vertex"})
+    secrets = Secrets(gitlab_token="test-pat")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "example-project")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "global")
+    monkeypatch.delenv(missing_variable, raising=False)
+
+    with pytest.raises(ValueError, match=missing_variable):
+        create_app(settings, secrets, tmp_path)
 
 
 def test_app_requires_azure_endpoint(make_settings, tmp_path, monkeypatch):

@@ -24,6 +24,7 @@ from agno.models.mistral import MistralChat
 from agno.models.ollama import Ollama
 from agno.models.openai import OpenAIResponses
 from agno.models.openrouter import OpenRouter
+from agno.models.vertexai.claude import Claude as VertexClaude
 from agno.models.xai import xAI
 from agno.run.agent import RunOutput
 from agno.run.base import RunStatus
@@ -31,6 +32,7 @@ from agno.skills import LocalSkills, Skills
 from agno.tools.function import Function
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError
+from google.auth.exceptions import DefaultCredentialsError, GoogleAuthError
 from pydantic import BaseModel, Field, ValidationError
 
 from ..application.compatibility import MemberSource
@@ -204,6 +206,31 @@ def _run_model_call(
             "The model provider rejected the review credentials.",
             retryable=False,
         ) from None
+    except DefaultCredentialsError as error:
+        logger.error(
+            "Google Cloud credentials error for %s/%s (%s) after %.1fs: %s",
+            config.provider,
+            config.id,
+            label,
+            time.monotonic() - started_at,
+            error,
+        )
+        raise ReviewFailure(
+            "The Google Vertex AI client could not load Google Cloud credentials.",
+            retryable=False,
+        ) from None
+    except GoogleAuthError as error:
+        logger.error(
+            "Google Cloud auth error for %s/%s (%s) after %.1fs: %s",
+            config.provider,
+            config.id,
+            label,
+            time.monotonic() - started_at,
+            error,
+        )
+        raise ReviewFailure(
+            "The Google Vertex AI client could not authenticate with Google Cloud."
+        ) from None
     except ModelProviderError as error:
         logger.error(
             "Model provider error for %s/%s (%s, status=%s) after %.1fs: %s",
@@ -286,6 +313,36 @@ def build_model(config: ModelConfig, api_key: str | None) -> Model:
         return Gemini(
             id=config.id,
             api_key=api_key,
+            timeout=config.timeout_seconds,
+            thinking_level=config.reasoning_effort,
+            max_output_tokens=output_tokens,
+        )
+    if config.provider == "google-vertex":
+        project_id = getenv("GOOGLE_CLOUD_PROJECT", "").strip()
+        location = getenv("GOOGLE_CLOUD_LOCATION", "").strip()
+        if not project_id or not location:
+            raise ReviewFailure(
+                "GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION are required for "
+                "Google Vertex AI.",
+                retryable=False,
+            )
+        if config.id.startswith("claude-"):
+            return VertexClaude(
+                id=config.id,
+                project_id=project_id,
+                region=location,
+                timeout=config.timeout_seconds,
+                output_config={"effort": config.reasoning_effort}
+                if config.reasoning_effort
+                else None,
+                max_tokens=output_tokens,
+                client_params={"max_retries": 0},
+            )
+        return Gemini(
+            id=config.id,
+            vertexai=True,
+            project_id=project_id,
+            location=location,
             timeout=config.timeout_seconds,
             thinking_level=config.reasoning_effort,
             max_output_tokens=output_tokens,
