@@ -203,15 +203,15 @@ def test_inline_publication_falls_back_when_gitlab_rejects_the_position(
 
     def respond(request):
         requests.append(request)
-        return httpx.Response(
-            status if request.url.path.endswith("/discussions") else 201
-        )
+        if len(requests) == 1:
+            return httpx.Response(status)
+        return httpx.Response(201)
 
     gateway = gitlab_gateway(respond)
     marker = f"{'a' * 64}:1"
     suggestion = "````suggestion:-0+0\ncode\n````" if side == "new" else None
     position = DiffPosition(refs, "old.conf", "new.conf", side, 5)
-    gateway.publish(42, 3, Note("Finding", position, suggestion), marker)
+    gateway.publish(42, 3, Note("Finding", position, suggestion, resolvable=True), marker)
 
     inline = json.loads(requests[0].content)
     assert requests[0].method == "POST"
@@ -234,11 +234,31 @@ def test_inline_publication_falls_back_when_gitlab_rejects_the_position(
         assert len(requests) == 1
     else:
         assert len(requests) == 2
-        assert requests[1].url.path == "/api/v4/projects/42/merge_requests/3/notes"
+        assert requests[1].url.path == "/api/v4/projects/42/merge_requests/3/discussions"
         assert json.loads(requests[1].content) == {
             "body": expected_body
             + "\n\nGitLab could not attach this finding to the diff.",
         }
+
+
+def test_file_level_finding_posts_resolvable_discussion_while_summary_posts_note(
+    gitlab_gateway,
+):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(201)
+
+    gateway = gitlab_gateway(respond)
+    gateway.publish(42, 3, Note("File finding", resolvable=True), f"{'a' * 64}:1")
+    gateway.publish(42, 3, Note("Summary", resolvable=False), f"{'a' * 64}:0")
+
+    assert [req.url.path for req in requests] == [
+        "/api/v4/projects/42/merge_requests/3/discussions",
+        "/api/v4/projects/42/merge_requests/3/notes",
+    ]
+    assert "position" not in json.loads(requests[0].content)
 
 
 def test_inline_publication_does_not_fall_back_on_server_failure(gitlab_gateway, refs):

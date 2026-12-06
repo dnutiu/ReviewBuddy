@@ -276,7 +276,7 @@ def test_saved_review_persists_finding_count_and_fingerprints(tmp_path):
     path = tmp_path / "plans.sqlite3"
     repo = SqliteReviewRepository(path)
     plan = PublicationPlan(
-        findings=[],
+        findings=[Note("File finding", resolvable=True)],
         summary="Summary",
         verdict="findings",
         approve=False,

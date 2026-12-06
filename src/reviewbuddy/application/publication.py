@@ -79,6 +79,7 @@ class Note:
     body: str
     position: DiffPosition | None = None
     inline_suggestion: str | None = None
+    resolvable: bool = False
 
 
 @dataclass(frozen=True)
@@ -197,7 +198,9 @@ def _format_finding_notes(
             f"**Impact** {_safe_text(finding.explanation, 1600)}\n\n"
             f"**Suggested fix** {_safe_text(finding.remediation, 1000)}"
         )
-        notes.append(Note(body, verified.position, _suggestion_block(verified)))
+        notes.append(
+            Note(body, verified.position, _suggestion_block(verified), resolvable=True)
+        )
     return notes, severity_counts
 
 

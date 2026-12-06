@@ -358,6 +358,7 @@ class SqliteReviewRepository(
                 item["body"],
                 decode_position(item["position"]) if item["position"] else None,
                 item.get("inline_suggestion"),
+                resolvable=bool(item.get("resolvable", False)),
             )
             for item in data["findings"]
         ]
@@ -387,6 +388,7 @@ class SqliteReviewRepository(
                     if note.position
                     else None,
                     "inline_suggestion": note.inline_suggestion,
+                    **({"resolvable": True} if note.resolvable else {}),
                 }
                 for note in plan.findings
             ],
@@ -423,6 +425,7 @@ class SqliteReviewRepository(
                 item["body"],
                 decode_position(item["position"]) if item["position"] else None,
                 item.get("inline_suggestion"),
+                resolvable=bool(item.get("resolvable", False)),
             )
             for item in data["findings"]
         ]
@@ -447,6 +450,7 @@ class SqliteReviewRepository(
                     if note.position
                     else None,
                     "inline_suggestion": note.inline_suggestion,
+                    **({"resolvable": True} if note.resolvable else {}),
                 }
                 for note in plan.findings
             ],

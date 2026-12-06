@@ -108,6 +108,7 @@ def test_file_level_finding_has_no_inline_position_or_approval(refs):
     assert "**Severity** ⚠️ 1 medium" in plan.summary.splitlines()
     (note,) = plan.findings
     assert note.position is None
+    assert note.resolvable is True
     assert "**Location** change.md" in note.body.splitlines()
 
 

@@ -291,8 +291,8 @@ class GitLabGateway:
     def publish(self, project_id: int, iid: int, note: Note, marker: str) -> None:
         """Post a marked comment and try to attach it to the changed line.
 
-        If GitLab rejects the inline position, post the comment on the merge
-        request itself.
+        If GitLab rejects the inline position, post a resolvable discussion on
+        the merge request itself so the finding can still be resolved once fixed.
         """
         path = self._mr_path(project_id, iid)
         marker_suffix = f"\n\n<!-- reviewbuddy:{marker} -->"
@@ -311,7 +311,12 @@ class GitLabGateway:
                 return
             # A large or renamed diff can have no matching GitLab line even when it exists locally.
             body += "\n\nGitLab could not attach this finding to the diff."
-        self._check_status(self.client.post(f"{path}/notes", json={"body": body}))
+            self._check_status(
+                self.client.post(f"{path}/discussions", json={"body": body})
+            )
+            return
+        endpoint = f"{path}/discussions" if note.resolvable else f"{path}/notes"
+        self._check_status(self.client.post(endpoint, json={"body": body}))
 
     def prune_review_comments(self, project_id: int, iid: int, marker: str) -> None:
         """Delete standalone start notes and summaries older than the newest summary."""
