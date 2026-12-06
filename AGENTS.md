@@ -23,6 +23,14 @@ Use four spaces for indentation, `snake_case` for functions and modules, and `Pa
 
 Use pytest with `test_*.py` files and `test_*` functions. Group tests by layer under `tests/unit/` and `tests/integration/`. Share setup with pytest fixtures. Use temporary databases and simulated GitLab or OpenAI responses so tests run without live credentials. Add focused regression cases for changed behavior, especially around retries, revision deduplication, or concurrent jobs.
 
+## Documentation, README & Models
+
+Whenever new features or code changes affect user-facing behavior, architecture, configuration, or data structures, update the corresponding documentation and models in the same change:
+
+- **README (`README.md`)**: Keep setup steps, feature descriptions, configuration examples, environment variables, and provider/model snippets accurate.
+- **Docs (`docs/`)**: Update the documentation site (`docs/index.html`, `docs/guide.html`, `docs/providers.html`, `docs/app.js`) and `docs/user-guide.md` whenever features, architecture, configuration keys, deployment flows, or provider options change.
+- **Models**: Keep both domain/configuration models (`src/reviewbuddy/domain/`, `src/reviewbuddy/config.py`) and LLM provider/model definitions, defaults, and examples (`src/reviewbuddy/infrastructure/agno.py`, `configuration.yaml`, `.env.example`, `README.md`, `docs/providers.html`, `docs/app.js`) synchronized with the code.
+
 ## Commit & Pull Request Guidelines
 
 Use short imperative commit subjects, such as `Refactor ReviewBuddy into onion architecture`. In pull requests, describe the change, list the verification commands you ran, and link related issues when available. Call out changes to configuration or persisted data when they affect upgrades.
