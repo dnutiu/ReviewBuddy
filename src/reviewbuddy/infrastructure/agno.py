@@ -9,7 +9,6 @@ from collections.abc import Callable
 from dataclasses import asdict
 from os import getenv
 from pathlib import Path
-from sysconfig import get_path
 from typing import Literal
 
 import boto3
@@ -382,20 +381,21 @@ def build_model(config: ModelConfig, api_key: str | None) -> Model:
 
 
 def _load_review_skills() -> Skills:
-    """Load built-in skills and the operator's custom skills for this review."""
-    source_skills = Path(__file__).resolve().parents[3] / "skills"
-    builtin_skills = source_skills / "reviewbuddy-skills"
-    if not builtin_skills.is_dir():
-        builtin_skills = Path(get_path("data")) / "reviewbuddy-skills"
-    loaders = [LocalSkills(str(builtin_skills))]
+    """Load review skills from REVIEWBUDDY_SKILLS_DIR or the default skills directory."""
+    skills_dir = getenv("REVIEWBUDDY_SKILLS_DIR")
+    if skills_dir:
+        skills_path = Path(skills_dir)
+        if not skills_path.is_dir():
+            raise ReviewFailure("REVIEWBUDDY_SKILLS_DIR must point to a directory.")
+        return Skills(loaders=[LocalSkills(str(skills_path))])
 
-    custom_dir = getenv("REVIEWBUDDY_SKILLS_DIR")
-    custom_skills = Path(custom_dir) if custom_dir else source_skills / "custom"
-    if custom_skills.is_dir():
-        loaders.append(LocalSkills(str(custom_skills)))
-    elif custom_dir:
-        raise ReviewFailure("REVIEWBUDDY_SKILLS_DIR must point to a directory.")
-    return Skills(loaders=loaders)
+    for candidate in (
+        Path.cwd() / "skills",
+        Path(__file__).resolve().parents[3] / "skills",
+    ):
+        if candidate.is_dir():
+            return Skills(loaders=[LocalSkills(str(candidate))])
+    return Skills(loaders=[])
 
 
 class AgnoReviewEngine:

@@ -283,11 +283,14 @@ repository tools. The per-server `timeout_seconds` defaults to 15 and applies to
 setup and to each tool call. If setup fails or an allowlisted tool is missing,
 the review job follows its normal retry flow.
 
-### Add custom review skills
+### Customize review skills
 
-ReviewBuddy ships the skills in `skills/reviewbuddy-skills/`. Put each custom
-skill in its own folder under `skills/custom/`. For example, create
-`skills/custom/review-api-conventions/SKILL.md` with these contents.
+ReviewBuddy ships five default skills directly in `skills/`
+(`review-correctness`, `review-security`, `review-compatibility`,
+`review-testing`, and `review-structure`). You have full control over this
+directory: edit or remove any default skill, or add a new skill in its own
+folder under `skills/`. For example, create
+`skills/review-api-conventions/SKILL.md` with these contents.
 
 ```markdown
 ---
@@ -299,20 +302,20 @@ Check that new list endpoints follow the pagination convention used by adjacent
 endpoints.
 ```
 
-The `name` must match the folder name. ReviewBuddy loads skills for each review.
-Use a unique name to add a skill, or reuse a built-in name to override that skill.
-Mount skills from sources you trust, since Agno can execute scripts bundled
-with a skill.
+The `name` must match the folder name. ReviewBuddy loads skills from the active
+skills directory for each review. Mount skills from sources you trust, since
+Agno can execute scripts bundled with a skill.
 
-Compose mounts `./skills/custom` read-only. Set
+Compose mounts `./skills` read-only at `/etc/reviewbuddy/skills`. Set
 `REVIEWBUDDY_SKILLS_DIR=./my-review-skills` in `.env` to mount another existing
-host directory, then run `docker compose up -d` to apply the mount. You can edit
-files in the mounted directory without rebuilding the image.
+host directory, then run `docker compose up -d` to apply the mount. You can edit,
+add, or remove files in the mounted directory without rebuilding the image.
 
-For plain Docker or Kubernetes, mount the directory read-only at
+For plain Docker or Kubernetes, mount your skills directory read-only at
 `/etc/reviewbuddy/skills` and set `REVIEWBUDDY_SKILLS_DIR` to that path in the
-container environment. For local runs, set the variable to a local directory
-to override the default `skills/custom/` lookup.
+container environment (if unset, the container falls back to `/app/skills`). For
+local runs, ReviewBuddy loads `./skills` by default or uses
+`REVIEWBUDDY_SKILLS_DIR` when set.
 
 ### Webhook mode
 
@@ -464,7 +467,8 @@ Remove the MR references to mark the report inactive.
   `REVIEW__REPOSITORY_RETENTION_DAYS` in the service environment to change
   the retention period.
 - The default prompt prioritizes actionable regressions, with Agno skills for
-  correctness, defensive security, and compatibility. ReviewBuddy sends diff
+  correctness, defensive security, compatibility, test coverage, and code
+  structure. ReviewBuddy sends diff
   and relevant source text to the configured model provider. Its code tools read
   tracked Git blobs, paths, and diff hunks (`read_file`, `list_files`, and
   `read_patch`), and reviewing a change never runs project code. Large diffs

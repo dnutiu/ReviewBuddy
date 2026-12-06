@@ -113,8 +113,8 @@
             <dd class="metric-value">Zero</dd>
           </div>
           <div class="metric">
-            <dt class="metric-label">Built-in Skills</dt>
-            <dd class="metric-value">3 + Custom</dd>
+            <dt class="metric-label">Review Skills</dt>
+            <dd class="metric-value">Customizable</dd>
           </div>
           <div class="metric">
             <dt class="metric-label">Policy &amp; Queue</dt>
@@ -326,10 +326,10 @@
                 <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8"/>
               </svg>
             </div>
-            <h3>MCP servers &amp; custom skills</h3>
+            <h3>MCP servers &amp; review skills</h3>
             <p>
-              Attach Jira, Brave Search, or internal business-rule MCP servers, and drop your team's
-              conventions into <code>skills/custom/</code> without rebuilding the container image.
+              Attach Jira, Brave Search, or internal business-rule MCP servers, and edit, remove, or
+              add team conventions directly in <code>skills/</code> without rebuilding the container image.
             </p>
           </article>
 
@@ -400,8 +400,8 @@
             <span class="step-num">3</span>
             <h3>Analyze</h3>
             <p>
-              The Agno agent loads built-in &amp; custom skills, reads relevant callers/tests via
-              read-only Git tools, and calls configured MCP servers.
+              The Agno agent loads skills from your <code>skills/</code> directory, reads relevant
+              callers/tests via read-only Git tools, and calls configured MCP servers.
             </p>
           </li>
 
@@ -426,20 +426,21 @@
       </div>
     </section>
 
-    <!-- Built-in Skills -->
+    <!-- Default Review Skills -->
     <section class="section section-surface">
       <div class="container">
         <div class="section-header" data-reveal>
-          <p class="eyebrow">Built-in Expertise</p>
-          <h2 class="section-title">Three focused review skills out of the box.</h2>
+          <p class="eyebrow">Customizable Expertise</p>
+          <h2 class="section-title">Five focused review skills out of the box.</h2>
           <p class="section-lead">
-            Every review loads structured Agno skills from <code>skills/reviewbuddy-skills/</code>.
-            Override any skill or add your own team guidelines under <code>skills/custom/</code>.
+            Every review loads structured Agno skills directly from <code>skills/</code> (or
+            <code>REVIEWBUDDY_SKILLS_DIR</code>). Edit or remove any default skill, or add your own
+            team guidelines in the same directory.
           </p>
         </div>
 
-        <div class="grid-3">
-          <article class="card" data-reveal>
+        <div class="bento-grid">
+          <article class="card bento-span-4" data-reveal>
             <span class="badge blue card-badge">review-correctness</span>
             <h3>Behavioral &amp; concurrency bugs</h3>
             <p>
@@ -448,7 +449,7 @@
             </p>
           </article>
 
-          <article class="card reveal-d1" data-reveal>
+          <article class="card bento-span-4 reveal-d1" data-reveal>
             <span class="badge mint card-badge">review-security</span>
             <h3>Defensive security boundaries</h3>
             <p>
@@ -457,12 +458,30 @@
             </p>
           </article>
 
-          <article class="card reveal-d2" data-reveal>
+          <article class="card bento-span-4 reveal-d2" data-reveal>
             <span class="badge card-badge">review-compatibility</span>
             <h3>APIs, schemas &amp; rollouts</h3>
             <p>
               Traces omitted fields, defaults, serialized formats, and database migrations across
               staggered rollouts, rollbacks, and restarts after partial completion.
+            </p>
+          </article>
+
+          <article class="card bento-span-6" data-reveal>
+            <span class="badge blue card-badge">review-testing</span>
+            <h3>Unit &amp; integration test coverage</h3>
+            <p>
+              Checks whether new or modified functionality, failure paths, and bug fixes are guarded
+              by meaningful unit or integration tests asserting observable behavior.
+            </p>
+          </article>
+
+          <article class="card bento-span-6 reveal-d1" data-reveal>
+            <span class="badge mint card-badge">review-structure</span>
+            <h3>Clean architecture &amp; modularity</h3>
+            <p>
+              Spots tangled functions, leaked layer responsibilities, circular dependencies, and
+              duplication before changes grow into unmaintainable spaghetti code.
             </p>
           </article>
         </div>

@@ -36,7 +36,7 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        source: ${REVIEWBUDDY_SKILLS_DIR:-./skills/custom}
+        source: ${REVIEWBUDDY_SKILLS_DIR:-./skills}
         target: /etc/reviewbuddy/skills
         read_only: true
         bind:

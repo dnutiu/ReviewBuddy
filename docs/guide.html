@@ -329,19 +329,21 @@ docker compose -f compose.yaml -f compose.webhook.yaml up --build -d</code></pre
 
         <!-- 3. Custom Review Skills -->
         <section id="skills" class="doc-section">
-          <h2>3. Add Custom Review Skills</h2>
+          <h2>3. Customize Review Skills</h2>
           <p>
-            ReviewBuddy ships three built-in skills in <code>skills/reviewbuddy-skills/</code>
-            (<code>review-correctness</code>, <code>review-security</code>, and
-            <code>review-compatibility</code>). Teach the reviewer your own engineering standards by
-            creating a folder per skill under <code>skills/custom/</code>.
+            ReviewBuddy ships five default skills directly in <code>skills/</code>
+            (<code>review-correctness</code>, <code>review-security</code>,
+            <code>review-compatibility</code>, <code>review-testing</code>, and
+            <code>review-structure</code>). You have full control over this directory: edit or
+            remove any default skill, or teach the reviewer your own engineering standards by
+            creating a folder per skill under <code>skills/</code>.
           </p>
 
           <div class="code-window">
             <div class="code-bar">
               <div class="code-bar-left">
                 <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-                <span class="code-filename">skills/custom/review-api-conventions/SKILL.md</span>
+                <span class="code-filename">skills/review-api-conventions/SKILL.md</span>
               </div>
               <button class="copy-btn" type="button" data-copy><span class="copy-label">Copy</span></button>
             </div>
@@ -356,12 +358,12 @@ endpoints and return cursor tokens consistently across empty pages.</code></pre>
 
           <div class="grid-2">
             <div class="card">
-              <h3>Live reloading, zero rebuilds</h3>
+              <h3>Live reloading, full control</h3>
               <p>
-                Compose mounts <code>./skills/custom</code> read-only at <code>/etc/reviewbuddy/skills</code>.
-                ReviewBuddy loads skills per review, so edits take effect immediately without rebuilding the
-                image. Use a unique <code>name</code> (matching the folder) to add a skill, or reuse a
-                built-in name to override it.
+                Compose mounts <code>./skills</code> read-only at <code>/etc/reviewbuddy/skills</code>.
+                ReviewBuddy loads skills from that directory for every review, so edits, additions,
+                and removals take effect immediately without rebuilding the image. Keep each skill's
+                <code>name</code> matching its folder name.
               </p>
             </div>
 
@@ -369,8 +371,9 @@ endpoints and return cursor tokens consistently across empty pages.</code></pre>
               <h3>Custom directory &amp; trust model</h3>
               <p>
                 Set <code>REVIEWBUDDY_SKILLS_DIR=./my-review-skills</code> in <code>.env</code> (or mount
-                at <code>/etc/reviewbuddy/skills</code> in Kubernetes). Mount skills only from trusted
-                sources, because Agno can execute helper scripts bundled with a skill.
+                at <code>/etc/reviewbuddy/skills</code> in Kubernetes) to load skills exclusively from
+                your own directory. Mount skills only from trusted sources, because Agno can execute
+                helper scripts bundled with a skill.
               </p>
             </div>
           </div>
@@ -561,7 +564,7 @@ docker run --rm \
   -e REVIEWBUDDY_SKILLS_DIR=/etc/reviewbuddy/skills \
   -v reviewbuddy-data:/data \
   -v "$(pwd)/configuration.yaml:/etc/reviewbuddy/config.yaml:ro" \
-  -v "$(pwd)/skills/custom:/etc/reviewbuddy/skills:ro" \
+  -v "$(pwd)/skills:/etc/reviewbuddy/skills:ro" \
   reviewbuddy:local</code></pre>
                   </div>
                 </div>

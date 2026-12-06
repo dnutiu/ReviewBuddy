@@ -242,7 +242,48 @@ def source(refs):
     return source
 
 
-def test_engine_loads_mounted_skills_alongside_builtins(
+def test_engine_loads_default_skills_from_repository_skills_directory(
+    agent, make_settings, source, tmp_path, monkeypatch
+):
+    monkeypatch.delenv("REVIEWBUDDY_SKILLS_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    AgnoReviewEngine(make_settings(), "fake-key")._build_agent(source)
+
+    skills = agent.call_args.kwargs["skills"]
+    assert set(skills.get_skill_names()) == {
+        "review-compatibility",
+        "review-correctness",
+        "review-security",
+        "review-structure",
+        "review-testing",
+    }
+
+
+def test_engine_loads_skills_from_working_directory_skills_folder(
+    agent, make_settings, source, tmp_path, monkeypatch
+):
+    skill_dir = tmp_path / "skills" / "review-api-conventions"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: review-api-conventions\n"
+        "description: Check the team's API conventions.\n---\n\n"
+        "Check pagination on new list endpoints.\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("REVIEWBUDDY_SKILLS_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    AgnoReviewEngine(make_settings(), "fake-key")._build_agent(source)
+
+    skills = agent.call_args.kwargs["skills"]
+    assert set(skills.get_skill_names()) == {"review-api-conventions"}
+    assert skills.get_skill("review-api-conventions").instructions == (
+        "Check pagination on new list endpoints."
+    )
+
+
+def test_engine_loads_only_skills_from_configured_skills_directory(
     agent, make_settings, source, tmp_path, monkeypatch
 ):
     skill_dir = tmp_path / "review-api-conventions"
@@ -254,23 +295,17 @@ def test_engine_loads_mounted_skills_alongside_builtins(
         encoding="utf-8",
     )
     monkeypatch.setenv("REVIEWBUDDY_SKILLS_DIR", str(tmp_path))
-    monkeypatch.chdir(tmp_path)
 
     AgnoReviewEngine(make_settings(), "fake-key")._build_agent(source)
 
     skills = agent.call_args.kwargs["skills"]
-    assert set(skills.get_skill_names()) == {
-        "review-api-conventions",
-        "review-compatibility",
-        "review-correctness",
-        "review-security",
-    }
+    assert set(skills.get_skill_names()) == {"review-api-conventions"}
     assert skills.get_skill("review-api-conventions").instructions == (
         "Check pagination on new list endpoints."
     )
 
 
-def test_engine_reports_a_missing_custom_skills_directory(
+def test_engine_reports_a_missing_skills_directory(
     make_settings, source, tmp_path, monkeypatch
 ):
     monkeypatch.setenv("REVIEWBUDDY_SKILLS_DIR", str(tmp_path / "missing"))

@@ -59,5 +59,7 @@ instructions:
   - Load the review-correctness skill before evaluating the patch.
   - Use review-security for trust boundaries, auth, secrets, or external inputs.
   - Use review-compatibility for schemas, migrations, public APIs, or configuration.
+  - Use review-testing to verify new or changed functionality has unit or integration test coverage.
+  - Use review-structure when changes add significant logic, modules, or cross-layer dependencies.
   - Use tests and existing callers to verify assumptions about changed behavior.
   - Write concise findings in English, with one issue per thread.

@@ -4,7 +4,7 @@
 
 ReviewBuddy is a Python 3.15 service. Under `src/reviewbuddy/`, `domain/` holds review rules and revision models, `application/` runs the workflow through interfaces, and `infrastructure/` implements Git, GitLab, SQLite, and Agno adapters. `interfaces/` serves HTTP endpoints and `bootstrap.py` wires the service together. Keep dependencies pointing toward the domain.
 
-Tests live in `tests/`. Review prompts live in `configuration.yaml`, and built-in skills live in `skills/reviewbuddy-skills/`. Put deployment-specific skills in `skills/custom/` or set `REVIEWBUDDY_SKILLS_DIR` to another directory. Compose mounts the custom directory read-only. The Docker quickstart is in `docs/`, and Kubernetes manifests are in `deploy/`.
+Tests live in `tests/`. Review prompts live in `configuration.yaml`, and review skills live in `skills/` (or the directory set in `REVIEWBUDDY_SKILLS_DIR`). Compose mounts `./skills` (or `REVIEWBUDDY_SKILLS_DIR`) read-only. The Docker quickstart and documentation site live in `docs/`, and Kubernetes manifests are in `deploy/`.
 
 ## Build, Test, and Development Commands
 
