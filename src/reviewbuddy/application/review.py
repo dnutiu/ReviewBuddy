@@ -10,8 +10,10 @@ from ..domain.reviews import (
     MAX_FILE_PATCH_BYTES,
     MAX_PUBLISHED_FINDINGS,
     MAX_REVIEW_PARTS,
+    FileDiff,
     FileSummary,
     FindingDigest,
+    OpenThread,
     Patch,
     ReviewDecision,
     ReviewPart,
@@ -36,6 +38,7 @@ from .publication import (
     combine_chunk_publications,
     failure_note,
     finding_fingerprint,
+    open_thread_from_note,
     plan_chunk_publication,
     plan_publication,
     started_note,
@@ -87,6 +90,56 @@ def _partition_store_key(key: str, parts: list[ReviewPart]) -> str:
 def _part_scope_key(key: str, part_index: int) -> str:
     """Derive a deterministic 64-hex marker prefix for one review part."""
     return hashlib.sha256(f"{key}:part:{part_index}".encode()).hexdigest()
+
+
+def _validated_thread_updates(
+    result: ReviewResult,
+    patch: Patch,
+    open_threads: list[OpenThread],
+    *,
+    part_files: list[FileDiff] | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Filter model-reported thread updates against open threads and reviewed files."""
+    if not open_threads:
+        return (), ()
+    by_id = {thread.discussion_id: thread for thread in open_threads}
+    still_open = tuple(
+        sorted({tid for tid in result.still_open_thread_ids if tid in by_id})
+    )
+    if result.verdict == "incomplete":
+        return (), still_open
+
+    all_paths = {p for file in patch.files for p in (file.old_path, file.new_path)}
+    unpatched_paths = {
+        p
+        for file in patch.files
+        if not file.patch
+        for p in (file.old_path, file.new_path)
+    }
+    covered_files = part_files if part_files is not None else patch.files
+    reviewed_paths = {
+        p
+        for file in covered_files
+        if file.patch
+        for p in (file.old_path, file.new_path)
+    }
+    still_open_set = set(still_open)
+    resolved = tuple(
+        sorted(
+            {
+                tid
+                for tid in result.resolved_thread_ids
+                if tid in by_id
+                and tid not in still_open_set
+                and by_id[tid].path not in unpatched_paths
+                and (
+                    by_id[tid].path in reviewed_paths
+                    or by_id[tid].path not in all_paths
+                )
+            }
+        )
+    )
+    return resolved, still_open
 
 
 def report_review_failure(
@@ -306,13 +359,35 @@ class ReviewMergeRequest:
                 )
                 return plan, len(plan.findings), set()
             history = self.memory.recall(namespace, project.id)
+            open_threads = [
+                thread
+                for note in self.merge_requests.open_review_notes(
+                    job.project_id, job.iid
+                )
+                if (thread := open_thread_from_note(note)) is not None
+            ]
             if len(parts) == 1:
-                result = self.engine.review(project, mr, source, patch, history)
+                if open_threads:
+                    result = self.engine.review(
+                        project,
+                        mr,
+                        source,
+                        patch,
+                        history,
+                        open_threads=open_threads,
+                    )
+                else:
+                    result = self.engine.review(project, mr, source, patch, history)
+                resolved_ids, still_open_ids = _validated_thread_updates(
+                    result, patch, open_threads
+                )
                 plan = plan_publication(
                     evaluate_review(result, patch, refs),
                     refs,
                     self.auto_approve,
                     duration_seconds=time.monotonic() - started_at,
+                    resolved_thread_ids=resolved_ids,
+                    still_open_thread_ids=still_open_ids,
                 )
                 fingerprints = {
                     fp
@@ -331,6 +406,7 @@ class ReviewMergeRequest:
                 parts=parts,
                 history=history,
                 started_at=started_at,
+                open_threads=open_threads,
             )
 
     def _review_multiple_parts(
@@ -346,6 +422,7 @@ class ReviewMergeRequest:
         parts: list[ReviewPart],
         history: list[str],
         started_at: float,
+        open_threads: list[OpenThread] | None = None,
     ) -> tuple[PublicationPlan, int, set[tuple[str, str]]] | None:
         """Review each part in a fresh model run, saving and posting findings as each finishes."""
         changed_files = [
@@ -358,6 +435,10 @@ class ReviewMergeRequest:
             )
             for file in patch.files
         ]
+        all_patch_paths = {
+            p for file in patch.files for p in (file.old_path, file.new_path)
+        }
+        threads = open_threads or []
         validation_patch = Patch(files=patch.files, limitations=[])
         chunk_store_key = _partition_store_key(key, parts)
         prior_digests: list[FindingDigest] = []
@@ -380,13 +461,36 @@ class ReviewMergeRequest:
                     changed_files=changed_files,
                     prior_findings=list(prior_digests),
                 )
-                result = self.engine.review(
-                    project,
-                    mr,
-                    source,
-                    part_patch,
-                    history,
-                    part_context=part_context,
+                part_paths = {
+                    p for file in part.files for p in (file.old_path, file.new_path)
+                }
+                part_open_threads = [
+                    thread
+                    for thread in threads
+                    if thread.path in part_paths
+                    or (part.index == 1 and thread.path not in all_patch_paths)
+                ]
+                if part_open_threads:
+                    result = self.engine.review(
+                        project,
+                        mr,
+                        source,
+                        part_patch,
+                        history,
+                        part_context=part_context,
+                        open_threads=part_open_threads,
+                    )
+                else:
+                    result = self.engine.review(
+                        project,
+                        mr,
+                        source,
+                        part_patch,
+                        history,
+                        part_context=part_context,
+                    )
+                resolved_ids, still_open_ids = _validated_thread_updates(
+                    result, patch, part_open_threads, part_files=part.files
                 )
                 decision = evaluate_review(result, validation_patch, refs)
                 unique_findings = [
@@ -413,7 +517,12 @@ class ReviewMergeRequest:
                     "" if limitations else decision.summary,
                     limitations,
                 )
-                chunk_plan = plan_chunk_publication(deduped, refs)
+                chunk_plan = plan_chunk_publication(
+                    deduped,
+                    refs,
+                    resolved_thread_ids=resolved_ids,
+                    still_open_thread_ids=still_open_ids,
+                )
                 self.plans.save_review_chunk(chunk_store_key, part.index, chunk_plan)
             else:
                 chunk_plan = stored_chunk.plan
@@ -498,11 +607,16 @@ class ReviewMergeRequest:
         *,
         open_notes: list[OpenReviewNote] | None = None,
     ) -> tuple[bool, bool]:
-        """Resolve open ReviewBuddy finding threads that no longer appear in a complete review.
+        """Resolve open ReviewBuddy finding threads confirmed fixed or absent in a complete review.
 
         Returns (still_current, attempted_resolution).
         """
-        if plan.verdict == "incomplete" or current_fingerprints is None:
+        explicit_resolved = set(plan.resolved_thread_ids)
+        explicit_still_open = set(plan.still_open_thread_ids)
+        allow_implicit = (
+            plan.verdict != "incomplete" and current_fingerprints is not None
+        )
+        if not explicit_resolved and not allow_implicit:
             return True, False
         notes = (
             open_notes
@@ -516,10 +630,19 @@ class ReviewMergeRequest:
                 continue
             if open_note.discussion_id in seen:
                 continue
+            if open_note.discussion_id in explicit_still_open:
+                continue
             fingerprint = finding_fingerprint(open_note.body)
             if fingerprint is None:
                 continue
-            if plan.verdict == "clean" or fingerprint not in current_fingerprints:
+            if current_fingerprints is not None and fingerprint in current_fingerprints:
+                continue
+            should_resolve = open_note.discussion_id in explicit_resolved or (
+                allow_implicit
+                and not open_note.has_replies
+                and (plan.verdict == "clean" or fingerprint not in current_fingerprints)
+            )
+            if should_resolve:
                 seen.add(open_note.discussion_id)
                 to_resolve.append(open_note.discussion_id)
         for discussion_id in to_resolve:

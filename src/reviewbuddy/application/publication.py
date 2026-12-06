@@ -4,12 +4,13 @@ import html
 import re
 from collections import Counter
 from dataclasses import dataclass
-from typing import cast
+from typing import Literal, cast
 
 from ..domain.merge_requests import DiffRefs
 from ..domain.reviews import (
     DiffPosition,
     FindingDigest,
+    OpenThread,
     ReviewDecision,
     Severity,
     Verdict,
@@ -31,6 +32,8 @@ _FINDING_HEADING = re.compile(
     re.IGNORECASE,
 )
 _FINDING_LOCATION = re.compile(r"^\*\*Location\*\*\s+(.+)$")
+_LOCATION_WITH_LINE = re.compile(r"^(.+?)\s+·\s+(old|new)\s+line\s+(\d+)$")
+_SAFE_ESCAPED = re.compile(r"\\([\\`*_{}\[\]()!#@|])")
 _SEVERITY_PREFIX = "**Severity** "
 
 
@@ -72,6 +75,37 @@ def finding_fingerprint(body: str) -> tuple[str, str] | None:
     return finding.fingerprint() if finding else None
 
 
+def _unescape_safe_text(value: str) -> str:
+    """Reverse _safe_text escaping for structured comparison and model context."""
+    return html.unescape(_SAFE_ESCAPED.sub(r"\1", value))
+
+
+def open_thread_from_note(note: "OpenReviewNote") -> OpenThread | None:
+    """Parse an unresolved, resolvable ReviewBuddy finding note into an OpenThread."""
+    if not note.resolvable or not note.discussion_id:
+        return None
+    parsed = _parse_finding_note(note.body)
+    if parsed is None:
+        return None
+    if match := _LOCATION_WITH_LINE.fullmatch(parsed.location.strip()):
+        path = _unescape_safe_text(match[1])
+        side = cast(Literal["old", "new", "file"], match[2])
+        line = int(match[3])
+    else:
+        path = _unescape_safe_text(parsed.location.strip())
+        side = "file"
+        line = 0
+    return OpenThread(
+        discussion_id=note.discussion_id,
+        severity=parsed.severity,
+        path=path,
+        side=side,
+        line=line,
+        title=_unescape_safe_text(parsed.title),
+        has_replies=note.has_replies,
+    )
+
+
 @dataclass(frozen=True)
 class Note:
     """Hold a comment, with an optional inline location and suggestion block."""
@@ -89,6 +123,7 @@ class OpenReviewNote:
     body: str
     discussion_id: str | None = None
     resolvable: bool = False
+    has_replies: bool = False
 
 
 @dataclass(frozen=True)
@@ -101,6 +136,8 @@ class PublicationPlan:
     approve: bool
     finding_count: int | None = None
     fingerprints: tuple[tuple[str, str], ...] | None = None
+    resolved_thread_ids: tuple[str, ...] = ()
+    still_open_thread_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -113,6 +150,8 @@ class ChunkPlan:
     limitations: list[str]
     severity_counts: dict[Severity, int]
     digests: list[FindingDigest]
+    resolved_thread_ids: tuple[str, ...] = ()
+    still_open_thread_ids: tuple[str, ...] = ()
 
 
 def _safe_text(value: str, limit: int) -> str:
@@ -284,7 +323,13 @@ def summary_with_open_findings(
     ), count
 
 
-def plan_chunk_publication(decision: ReviewDecision, refs: DiffRefs) -> ChunkPlan:
+def plan_chunk_publication(
+    decision: ReviewDecision,
+    refs: DiffRefs,
+    *,
+    resolved_thread_ids: tuple[str, ...] = (),
+    still_open_thread_ids: tuple[str, ...] = (),
+) -> ChunkPlan:
     """Format one review part's verified findings and compact digests."""
     notes, severity_counts = _format_finding_notes(decision.findings)
     digests = [
@@ -304,6 +349,8 @@ def plan_chunk_publication(decision: ReviewDecision, refs: DiffRefs) -> ChunkPla
         limitations=list(decision.limitations),
         severity_counts=dict(severity_counts),
         digests=digests,
+        resolved_thread_ids=resolved_thread_ids,
+        still_open_thread_ids=still_open_thread_ids,
     )
 
 
@@ -320,12 +367,17 @@ def combine_chunk_publications(
     total_findings = 0
     limitations = list(patch_limitations)
     summaries: list[str] = []
+    still_open_ids: set[str] = set()
+    resolved_ids: set[str] = set()
     for index, chunk in enumerate(chunks, 1):
         severity_counts.update(chunk.severity_counts)
         total_findings += len(chunk.findings)
         limitations.extend(chunk.limitations)
+        still_open_ids.update(chunk.still_open_thread_ids)
+        resolved_ids.update(chunk.resolved_thread_ids)
         if chunk.summary.strip():
             summaries.append(f"Part {index}/{len(chunks)}: {chunk.summary.strip()}")
+    resolved_ids -= still_open_ids
     unique_limitations = list(dict.fromkeys(limitations))
 
     if unique_limitations or any(chunk.verdict == "incomplete" for chunk in chunks):
@@ -363,6 +415,8 @@ def combine_chunk_publications(
         approve=auto_approve and verdict == "clean",
         finding_count=total_findings,
         fingerprints=fingerprints,
+        resolved_thread_ids=tuple(sorted(resolved_ids)),
+        still_open_thread_ids=tuple(sorted(still_open_ids)),
     )
 
 
@@ -372,6 +426,8 @@ def plan_publication(
     auto_approve: bool,
     *,
     duration_seconds: float | None = None,
+    resolved_thread_ids: tuple[str, ...] = (),
+    still_open_thread_ids: tuple[str, ...] = (),
 ) -> PublicationPlan:
     """Format the findings and summary, and flag clean reviews for approval."""
     notes, severity_counts = _format_finding_notes(decision.findings)
@@ -385,5 +441,10 @@ def plan_publication(
         duration_seconds=duration_seconds,
     )
     return PublicationPlan(
-        notes, summary, decision.verdict, auto_approve and decision.verdict == "clean"
+        notes,
+        summary,
+        decision.verdict,
+        auto_approve and decision.verdict == "clean",
+        resolved_thread_ids=resolved_thread_ids,
+        still_open_thread_ids=still_open_thread_ids,
     )

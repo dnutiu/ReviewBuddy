@@ -772,7 +772,9 @@ def test_resuming_saved_multipart_findings_plan_still_resolves_fixed_threads(
     finding_a = Finding("high", "a.py", "new", 1, "Bug A", "Impact A.", "Fix A.")
     finding_b = Finding("low", "b.py", "new", 1, "Bug B", "Impact B.", "Fix B.")
 
-    def review_side_effect(project, mr, src, part_patch, history, *, part_context=None):
+    def review_side_effect(
+        project, mr, src, part_patch, history, *, part_context=None, open_threads=None
+    ):
         if part_context.index == 1:
             return ReviewResult("findings", "Found A.", [finding_a])
         return ReviewResult("findings", "Found B.", [finding_b])
@@ -846,3 +848,153 @@ def test_multipart_review_enforces_global_twenty_finding_cap(
     summary = gateway.publish.call_args.args[2].body
     assert "Review incomplete" in summary
     assert "Publication is limited to 20 findings." in summary
+
+
+def test_still_open_thread_ids_keep_shifted_thread_open_without_duplicate(
+    reviewer, gateway, source, job
+):
+    shifted_note = OpenReviewNote(
+        "**🔴 [HIGH]** Missing null check\n\n**Location** new.conf · new line 4\n\n**Impact** Crash.",
+        discussion_id="disc-shifted",
+        resolvable=True,
+    )
+    gateway.open_review_notes.return_value = [shifted_note]
+    reviewer.engine.review.return_value = ReviewResult(
+        "clean",
+        "No new issues.",
+        [],
+        still_open_thread_ids=["disc-shifted"],
+    )
+
+    reviewer.run(job)
+
+    passed_threads = reviewer.engine.review.call_args.kwargs["open_threads"]
+    assert [t.discussion_id for t in passed_threads] == ["disc-shifted"]
+    gateway.resolve_discussion.assert_not_called()
+    gateway.approve.assert_not_called()
+    summary = gateway.publish.call_args.args[2].body
+    assert summary.startswith("**📝 ReviewBuddy · 1 actionable finding**")
+    assert "Missing null check · new.conf · new line 4" in summary
+
+
+def test_explicit_resolved_thread_closes_covered_file_even_with_unrelated_binary(
+    reviewer, gateway, source, job
+):
+    source.patch.return_value = Patch(
+        files=[
+            FileDiff(
+                "old.conf",
+                "new.conf",
+                "@@ -5,1 +7,1 @@\n-old_value\n+new_value\n",
+                {7},
+                {5},
+            ),
+            FileDiff("logo.png", "logo.png", ""),
+        ],
+        limitations=["Binary change in logo.png."],
+    )
+    covered_note = OpenReviewNote(
+        "**🔴 [HIGH]** Fixed config bug\n\n**Location** new.conf · new line 7\n\n**Impact** Bad.",
+        discussion_id="disc-config",
+        resolvable=True,
+    )
+    unpatched_note = OpenReviewNote(
+        "**⚠️ [MEDIUM]** Asset issue\n\n**Location** logo.png\n\n**Impact** Bad.",
+        discussion_id="disc-binary",
+        resolvable=True,
+    )
+    gateway.open_review_notes.return_value = [covered_note, unpatched_note]
+
+    def resolve(_project_id, _iid, discussion_id):
+        if discussion_id == "disc-config":
+            gateway.open_review_notes.return_value.remove(covered_note)
+            return True
+        return False
+
+    gateway.resolve_discussion.side_effect = resolve
+    reviewer.engine.review.return_value = ReviewResult(
+        "clean",
+        "Config is clean.",
+        [],
+        resolved_thread_ids=["disc-config", "disc-binary"],
+    )
+
+    reviewer.run(job)
+
+    # Covered file thread is resolved; unpatched binary file thread is refused; MR is not approved.
+    gateway.resolve_discussion.assert_called_once_with(
+        job.project_id, job.iid, "disc-config"
+    )
+    gateway.approve.assert_not_called()
+    summary = gateway.publish.call_args.args[2].body
+    assert "Review incomplete" in summary
+    assert "Fixed config bug" not in summary
+    assert "Asset issue · logo.png" in summary
+
+
+def test_replied_thread_is_not_implicitly_resolved_without_explicit_confirmation(
+    reviewer, gateway, job
+):
+    replied_note = OpenReviewNote(
+        "**⚠️ [MEDIUM]** Discussed behavior\n\n**Location** new.conf · new line 7\n\n**Impact** Note.",
+        discussion_id="disc-replied",
+        resolvable=True,
+        has_replies=True,
+    )
+    gateway.open_review_notes.return_value = [replied_note]
+    reviewer.engine.review.return_value = ReviewResult("clean", "Clean.", [])
+
+    reviewer.run(job)
+
+    gateway.resolve_discussion.assert_not_called()
+    gateway.approve.assert_not_called()
+
+
+def test_multipart_review_scopes_open_threads_per_part(
+    reviewer, gateway, source, job
+):
+    reviewer.part_bytes = 2_000
+    file_a = FileDiff("a.py", "a.py", "@@ -1 +1 @@\n+" + "a" * 1600, {1}, set())
+    file_b = FileDiff("b.py", "b.py", "@@ -1 +1 @@\n+" + "b" * 1600, {1}, set())
+    source.patch.return_value = Patch([file_a, file_b])
+
+    thread_a = OpenReviewNote(
+        "**🔴 [HIGH]** Bug A\n\n**Location** a.py · new line 1\n\n**Impact** A.",
+        discussion_id="disc-a",
+        resolvable=True,
+    )
+    thread_b = OpenReviewNote(
+        "**🔴 [HIGH]** Bug B\n\n**Location** b.py · new line 1\n\n**Impact** B.",
+        discussion_id="disc-b",
+        resolvable=True,
+    )
+    thread_reverted = OpenReviewNote(
+        "**💡 [LOW]** Reverted\n\n**Location** old_removed.py · new line 3\n\n**Impact** C.",
+        discussion_id="disc-reverted",
+        resolvable=True,
+    )
+    gateway.open_review_notes.return_value = [thread_a, thread_b, thread_reverted]
+
+    seen_threads: dict[int, list[str]] = {}
+
+    def review_side_effect(
+        project, mr, src, part_patch, history, *, part_context=None, open_threads=None
+    ):
+        seen_threads[part_context.index] = [t.discussion_id for t in (open_threads or [])]
+        if part_context.index == 1:
+            return ReviewResult(
+                "clean", "Part 1 clean.", [], resolved_thread_ids=["disc-a", "disc-reverted"]
+            )
+        return ReviewResult(
+            "clean", "Part 2 clean.", [], still_open_thread_ids=["disc-b"]
+        )
+
+    reviewer.engine.review.side_effect = review_side_effect
+
+    reviewer.run(job)
+
+    assert seen_threads == {1: ["disc-a", "disc-reverted"], 2: ["disc-b"]}
+    assert gateway.resolve_discussion.call_args_list == [
+        call(job.project_id, job.iid, "disc-a"),
+        call(job.project_id, job.iid, "disc-reverted"),
+    ]

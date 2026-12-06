@@ -375,6 +375,8 @@ class SqliteReviewRepository(
             data["approve"],
             finding_count=data.get("finding_count"),
             fingerprints=fingerprints,
+            resolved_thread_ids=tuple(data.get("resolved_thread_ids", ())),
+            still_open_thread_ids=tuple(data.get("still_open_thread_ids", ())),
         )
         return StoredReview(plan, bool(row[1]))
 
@@ -400,6 +402,10 @@ class SqliteReviewRepository(
             data["finding_count"] = plan.finding_count
         if plan.fingerprints is not None:
             data["fingerprints"] = [list(fp) for fp in plan.fingerprints]
+        if plan.resolved_thread_ids:
+            data["resolved_thread_ids"] = list(plan.resolved_thread_ids)
+        if plan.still_open_thread_ids:
+            data["still_open_thread_ids"] = list(plan.still_open_thread_ids)
         with self._connect() as db:
             db.execute(
                 "INSERT INTO reviews (key, plan) VALUES (?, ?)", (key, json.dumps(data))
@@ -437,12 +443,14 @@ class SqliteReviewRepository(
             limitations=data.get("limitations", []),
             severity_counts=data.get("severity_counts", {}),
             digests=digests,
+            resolved_thread_ids=tuple(data.get("resolved_thread_ids", ())),
+            still_open_thread_ids=tuple(data.get("still_open_thread_ids", ())),
         )
         return StoredChunk(plan, bool(row[1]))
 
     def save_review_chunk(self, key: str, chunk_index: int, plan: ChunkPlan) -> None:
         """Save one review part's verified notes before publishing them."""
-        data = {
+        data: dict[str, object] = {
             "findings": [
                 {
                     "body": note.body,
@@ -469,6 +477,10 @@ class SqliteReviewRepository(
                 for digest in plan.digests
             ],
         }
+        if plan.resolved_thread_ids:
+            data["resolved_thread_ids"] = list(plan.resolved_thread_ids)
+        if plan.still_open_thread_ids:
+            data["still_open_thread_ids"] = list(plan.still_open_thread_ids)
         with self._connect() as db:
             db.execute(
                 "INSERT INTO review_chunks (review_key, chunk_index, plan) VALUES (?, ?, ?)",

@@ -282,6 +282,8 @@ def test_saved_review_persists_finding_count_and_fingerprints(tmp_path):
         approve=False,
         finding_count=2,
         fingerprints=(("a.py · new line 1", "bug a"), ("b.py · new line 2", "bug b")),
+        resolved_thread_ids=("disc-1",),
+        still_open_thread_ids=("disc-2",),
     )
 
     repo.save_review("multi-key", plan)

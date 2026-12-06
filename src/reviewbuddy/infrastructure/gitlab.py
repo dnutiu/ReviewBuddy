@@ -262,7 +262,11 @@ class GitLabGateway:
         for discussion in self._pages(f"{self._mr_path(project_id, iid)}/discussions"):
             raw_id = discussion.get("id")
             discussion_id = str(raw_id) if raw_id is not None else None
-            for note in discussion["notes"]:
+            discussion_notes = discussion["notes"]
+            has_replies = any(
+                entry["author"]["id"] != self.user_id for entry in discussion_notes
+            )
+            for note in discussion_notes:
                 if note["author"]["id"] != self.user_id:
                     continue
                 if note.get("resolved"):
@@ -273,6 +277,7 @@ class GitLabGateway:
                             body=note["body"],
                             discussion_id=discussion_id,
                             resolvable=bool(note.get("resolvable", False)),
+                            has_replies=has_replies,
                         )
                     )
         return notes

@@ -133,6 +133,7 @@ def test_open_review_notes_returns_only_unresolved_service_account_notes(
     open_body = (
         f"**🔴 [HIGH]** Bug\n\n**Location** a.py\n\n<!-- reviewbuddy:{marker_key}:1 -->"
     )
+    replied_body = f"**⚠️ [MEDIUM]** Discussed\n\n**Location** d.py\n\n<!-- reviewbuddy:{marker_key}:4 -->"
     resolved_body = f"**🔴 [HIGH]** Fixed\n\n**Location** b.py\n\n<!-- reviewbuddy:{marker_key}:2 -->"
     other_body = f"**🔴 [HIGH]** Other\n\n**Location** c.py\n\n<!-- reviewbuddy:{marker_key}:3 -->"
 
@@ -151,18 +152,50 @@ def test_open_review_notes_returns_only_unresolved_service_account_notes(
                             "resolved": False,
                             "body": open_body,
                         },
+                    ],
+                },
+                {
+                    "id": "disc-replied",
+                    "notes": [
+                        {
+                            "author": {"id": 10},
+                            "resolvable": True,
+                            "resolved": False,
+                            "body": replied_body,
+                        },
+                        {
+                            "author": {"id": 20},
+                            "resolvable": True,
+                            "resolved": False,
+                            "body": "Intentional behavior, see RFC.",
+                        },
+                    ],
+                },
+                {
+                    "id": "disc-resolved",
+                    "notes": [
                         {
                             "author": {"id": 10},
                             "resolvable": True,
                             "resolved": True,
                             "body": resolved_body,
                         },
+                    ],
+                },
+                {
+                    "id": "disc-other",
+                    "notes": [
                         {
                             "author": {"id": 20},
                             "resolvable": True,
                             "resolved": False,
                             "body": other_body,
                         },
+                    ],
+                },
+                {
+                    "id": "disc-plain",
+                    "notes": [
                         {
                             "author": {"id": 10},
                             "resolvable": False,
@@ -170,12 +203,20 @@ def test_open_review_notes_returns_only_unresolved_service_account_notes(
                             "body": "Plain note",
                         },
                     ],
-                }
+                },
             ],
         )
 
     assert gitlab_gateway(respond).open_review_notes(42, 3) == [
-        OpenReviewNote(body=open_body, discussion_id="disc-1", resolvable=True)
+        OpenReviewNote(
+            body=open_body, discussion_id="disc-1", resolvable=True, has_replies=False
+        ),
+        OpenReviewNote(
+            body=replied_body,
+            discussion_id="disc-replied",
+            resolvable=True,
+            has_replies=True,
+        ),
     ]
 
 

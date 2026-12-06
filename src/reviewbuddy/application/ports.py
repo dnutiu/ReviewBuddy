@@ -5,7 +5,7 @@ from contextlib import AbstractContextManager
 from typing import Protocol
 
 from ..domain.merge_requests import DiffRefs, MergeRequest, Project
-from ..domain.reviews import Patch, ReviewPartContext, ReviewResult
+from ..domain.reviews import OpenThread, Patch, ReviewPartContext, ReviewResult
 from .publication import Note, OpenReviewNote
 
 
@@ -151,6 +151,7 @@ class ReviewEngine(Protocol):
         history: list[str],
         *,
         part_context: ReviewPartContext | None = None,
+        open_threads: list[OpenThread] | None = None,
     ) -> ReviewResult:
         """Review the patch using the source files and previous project outcomes."""
         ...

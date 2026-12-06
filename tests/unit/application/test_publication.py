@@ -3,8 +3,10 @@
 import pytest
 
 from reviewbuddy.application.publication import (
+    OpenReviewNote,
     failure_note,
     finding_fingerprint,
+    open_thread_from_note,
     plan_publication,
     started_note,
 )
@@ -12,6 +14,7 @@ from reviewbuddy.domain.reviews import (
     CodeSuggestion,
     DiffPosition,
     Finding,
+    OpenThread,
     ReviewDecision,
     VerifiedFinding,
 )
@@ -208,3 +211,49 @@ def test_finding_fingerprint_distinguishes_lines_and_ignores_non_findings(refs):
     assert finding_fingerprint(line_42) != finding_fingerprint(line_99)
     assert finding_fingerprint(started_note(refs).body) is None
     assert finding_fingerprint(failure_note(refs.head_sha, "Error").body) is None
+
+
+def test_open_thread_from_note_unescapes_paths_and_ignores_unresolvable():
+    inline_note = OpenReviewNote(
+        body=(
+            r"**🔴 [HIGH]** Missing `check`"
+            "\n\n"
+            r"**Location** src/my\_app.py · new line 42"
+            "\n\n"
+            "**Impact** Crash."
+        ),
+        discussion_id="disc-1",
+        resolvable=True,
+        has_replies=True,
+    )
+    file_note = OpenReviewNote(
+        body=(
+            "**⚠️ [MEDIUM]** Unused file\n\n"
+            r"**Location** docs/my\_guide.md"
+        ),
+        discussion_id="disc-2",
+        resolvable=True,
+    )
+    unresolvable = OpenReviewNote(
+        body=file_note.body, discussion_id="disc-3", resolvable=False
+    )
+
+    assert open_thread_from_note(inline_note) == OpenThread(
+        discussion_id="disc-1",
+        severity="high",
+        path="src/my_app.py",
+        side="new",
+        line=42,
+        title="Missing `check`",
+        has_replies=True,
+    )
+    assert open_thread_from_note(file_note) == OpenThread(
+        discussion_id="disc-2",
+        severity="medium",
+        path="docs/my_guide.md",
+        side="file",
+        line=0,
+        title="Unused file",
+        has_replies=False,
+    )
+    assert open_thread_from_note(unresolvable) is None

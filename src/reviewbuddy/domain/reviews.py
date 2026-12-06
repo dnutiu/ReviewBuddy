@@ -64,12 +64,27 @@ class Finding:
 
 
 @dataclass(frozen=True)
+class OpenThread:
+    """Summarize an unresolved ReviewBuddy thread from an earlier commit."""
+
+    discussion_id: str
+    severity: Severity
+    path: str
+    side: Literal["old", "new", "file"]
+    line: int
+    title: str
+    has_replies: bool = False
+
+
+@dataclass(frozen=True)
 class ReviewResult:
-    """Hold the review engine's verdict, summary, and proposed findings."""
+    """Hold the review engine's verdict, summary, proposed findings, and thread status."""
 
     verdict: Verdict
     summary: str
     findings: list[Finding]
+    resolved_thread_ids: list[str] = field(default_factory=list)
+    still_open_thread_ids: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

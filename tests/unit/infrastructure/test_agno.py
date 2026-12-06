@@ -31,6 +31,7 @@ from reviewbuddy.domain.reviews import (
     FileSummary,
     Finding,
     FindingDigest,
+    OpenThread,
     Patch,
     ReviewPartContext,
     ReviewResult,
@@ -588,6 +589,52 @@ def test_engine_includes_part_context_and_prior_findings_for_split_reviews(
             "severity": "high",
             "title": "Null deref",
         }
+    ]
+
+
+def test_engine_passes_open_threads_and_returns_thread_status(
+    agent, make_settings, project, merge_request, source
+):
+    agent.return_value.run.return_value = SimpleNamespace(
+        status=RunStatus.completed,
+        content=ReviewResponse(
+            verdict="clean",
+            summary="Fixed one, one remains.",
+            findings=[],
+            resolved_thread_ids=["disc-fixed"],
+            still_open_thread_ids=["disc-open"],
+        ),
+    )
+    threads = [
+        OpenThread("disc-fixed", "high", "a.py", "new", 10, "Null deref", False),
+        OpenThread("disc-open", "medium", "a.py", "new", 20, "Missing check", True),
+    ]
+
+    result = AgnoReviewEngine(make_settings(), "fake-key").review(
+        project,
+        merge_request,
+        source,
+        Patch([FileDiff("a.py", "a.py", "@@ -1 +1 @@\n+x")]),
+        [],
+        open_threads=threads,
+    )
+
+    assert result == ReviewResult(
+        "clean",
+        "Fixed one, one remains.",
+        [],
+        resolved_thread_ids=["disc-fixed"],
+        still_open_thread_ids=["disc-open"],
+    )
+    instructions = " ".join(agent.call_args.kwargs["instructions"])
+    assert "open_review_threads" in instructions
+    assert "resolved_thread_ids" in instructions
+    assert "still_open_thread_ids" in instructions
+    prompt = agent.return_value.run.call_args.args[0]
+    payload = json.loads(prompt.split("\n\n", 1)[1])
+    assert [t["discussion_id"] for t in payload["open_review_threads"]] == [
+        "disc-fixed",
+        "disc-open",
     ]
 
 
