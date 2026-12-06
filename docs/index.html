@@ -1,0 +1,577 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const s = localStorage.getItem("color-scheme");
+      if (s === "light" || s === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = s;
+      }
+    } catch {}
+  </script>
+  <title>ReviewBuddy — Self-Hosted GitLab Merge Request Reviewer</title>
+  <meta name="description" content="Self-hosted GitLab merge request reviewer powered by Agno. Inspects diffs and source files safely, posts inline threads with Apply suggestion, and supports 10 model providers.">
+  <link rel="icon" type="image/png" href="assets/reviewbuddy-logo.png">
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="site-brand" href="index.html">
+        <img src="assets/reviewbuddy-logo.png" alt="" width="30" height="30">
+        <span>ReviewBuddy</span>
+      </a>
+
+      <div class="header-controls">
+        <nav class="site-nav" aria-label="Primary">
+          <button
+            class="menu-button"
+            type="button"
+            popovertarget="site-menu"
+            popovertargetaction="toggle"
+            aria-controls="site-menu"
+          >
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none">
+              <path d="M2.5 4.25h11M2.5 8h11M2.5 11.75h11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+            <span>Menu</span>
+          </button>
+
+          <ul id="site-menu" class="site-menu" popover="auto">
+            <li><a href="index.html" aria-current="page">Overview</a></li>
+            <li><a href="guide.html">User Guide</a></li>
+            <li><a href="providers.html">Providers</a></li>
+            <li><a href="guide.html#architecture">Architecture</a></li>
+            <li><a href="https://github.com/dnutiu/ReviewBuddy" rel="noopener">GitHub</a></li>
+          </ul>
+        </nav>
+
+        <button class="theme-toggle" type="button" data-theme-toggle>
+          <span class="theme-option-dark">
+            <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none">
+              <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="visually-hidden">Switch to dark theme</span>
+          </span>
+          <span class="theme-option-light">
+            <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none">
+              <circle cx="12" cy="12" r="4.2" stroke="currentColor" stroke-width="1.8"/>
+              <path d="M12 2.5v2.2M12 19.3v2.2M4.7 4.7l1.6 1.6M17.7 17.7l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.7 19.3l1.6-1.6M17.7 6.3l1.6-1.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+            <span class="visually-hidden">Switch to light theme</span>
+          </span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container hero-inner">
+        <img class="hero-logo" src="assets/reviewbuddy-logo.png" alt="ReviewBuddy logo" width="72" height="72">
+
+        <span class="eyebrow eyebrow-pill">
+          <span class="eyebrow-dot" aria-hidden="true"></span>
+          Self-Hosted GitLab Reviewer · Powered by Agno
+        </span>
+
+        <h1 id="main-content" class="display-title" tabindex="-1">
+          Merge request reviews that read like a senior teammate.
+        </h1>
+
+        <p class="hero-sub">
+          ReviewBuddy inspects the exact diff, explores callers and tests in a read-only Git checkout,
+          and posts actionable inline GitLab threads — complete with one-click
+          <strong>Apply suggestion</strong> fixes and commit-pinned summaries.
+        </p>
+
+        <div class="btn-row">
+          <a class="btn btn-primary" href="guide.html">
+            Read the User Guide
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none">
+              <path d="M3.5 8h9m0 0-3.5-3.5M12.5 8 9 11.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </a>
+          <a class="btn btn-secondary" href="providers.html">Configure Providers</a>
+          <a class="btn btn-subtle" href="#demo">See Live Example</a>
+        </div>
+
+        <dl class="hero-metrics">
+          <div class="metric">
+            <dt class="metric-label">Model Providers</dt>
+            <dd class="metric-value">10 Native</dd>
+          </div>
+          <div class="metric">
+            <dt class="metric-label">Project Code Run</dt>
+            <dd class="metric-value">Zero</dd>
+          </div>
+          <div class="metric">
+            <dt class="metric-label">Built-in Skills</dt>
+            <dd class="metric-value">3 + Custom</dd>
+          </div>
+          <div class="metric">
+            <dt class="metric-label">Policy &amp; Queue</dt>
+            <dd class="metric-value">Lean + TLA+</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <!-- Interactive Demo Showcase -->
+    <section id="demo" class="section">
+      <div class="container">
+        <div class="section-header" data-reveal>
+          <p class="eyebrow">Real GitLab Output</p>
+          <h2 class="section-title">Inline findings with one-click fixes.</h2>
+          <p class="section-lead">
+            Select any part of the walkthrough to see how ReviewBuddy anchors defects to exact lines,
+            explains real impact, and guards against duplicate or stale comments.
+          </p>
+        </div>
+
+        <div class="demo-grid">
+          <div class="demo-frame" data-reveal>
+            <div class="demo-chrome" aria-hidden="true">
+              <span class="window-dots"><span></span><span></span><span></span></span>
+              <span class="demo-url">gitlab.nuculabs.dev · examples/review_progress.py</span>
+              <span>MR Diff Thread</span>
+            </div>
+            <figure class="demo-figure">
+              <img
+                src="assets/demo.png"
+                alt="ReviewBuddy posting a medium-severity inline thread on line 11 of examples/review_progress.py, catching an operator-precedence bug in integer division, providing an Apply suggestion block, and posting a commit-pinned review summary."
+                width="1001"
+                height="1022"
+              >
+              <figcaption id="demo-live-caption">
+                Step 1 · ReviewBuddy validates the exact changed line in the GitLab diff before publishing so threads land cleanly on line 11 instead of drifting.
+              </figcaption>
+            </figure>
+          </div>
+
+          <div class="demo-walkthrough reveal-d1" data-reveal>
+            <button
+              type="button"
+              class="walkthrough-item"
+              aria-pressed="true"
+              data-demo-step="1"
+              data-demo-caption="Step 1 · ReviewBuddy validates the exact changed line in the GitLab diff before publishing so threads land cleanly on line 11 instead of drifting."
+            >
+              <span class="walkthrough-step">01 · Diff Anchor</span>
+              <h3>Pinned to the exact changed line</h3>
+              <p>
+                Every finding targets an added line — or a removed line when deletion caused the bug —
+                and falls back to a file-and-line note only if GitLab rejects the inline position.
+              </p>
+            </button>
+
+            <button
+              type="button"
+              class="walkthrough-item"
+              aria-pressed="false"
+              data-demo-step="2"
+              data-demo-caption="Step 2 · Impact-first writing explains the concrete triggering case: review_progress(3, 5) evaluates (3 // 5) * 100 = 0 instead of 60."
+            >
+              <span class="walkthrough-step">02 · Actionable Impact</span>
+              <h3>Real bugs, not style nitpicks</h3>
+              <p>
+                Reports triggering conditions, affected callers, and severity labels. Here it catches
+                <code>reviewed_files // total_files * 100</code> returning <code>0%</code> for any partial progress.
+              </p>
+            </button>
+
+            <button
+              type="button"
+              class="walkthrough-item"
+              aria-pressed="false"
+              data-demo-step="3"
+              data-demo-caption="Step 3 · When a fix fits adjacent added lines, ReviewBuddy attaches a native GitLab suggestion block developers can merge in one click."
+            >
+              <span class="walkthrough-step">03 · Apply Suggestion</span>
+              <h3>One-click GitLab code replacement</h3>
+              <p>
+                For localized fixes on adjacent added lines, ReviewBuddy generates a GitLab
+                <strong>Suggested change</strong> block ready to apply straight from the thread.
+              </p>
+            </button>
+
+            <button
+              type="button"
+              class="walkthrough-item"
+              aria-pressed="false"
+              data-demo-step="4"
+              data-demo-caption="Step 4 · The summary cites the exact commit SHA (fe06be04f9e2), severity breakdown, and hidden markers that keep retries idempotent."
+            >
+              <span class="walkthrough-step">04 · Verified Summary</span>
+              <h3>Commit-pinned summary &amp; optional approval</h3>
+              <p>
+                Summarizes findings for commit <code>fe06be04f9e2</code>. When a review is clean and
+                complete, optional <code>review.auto_approve: true</code> approves that exact SHA.
+              </p>
+            </button>
+
+            <div>
+              <p class="demo-links-caption">
+                Inspect live demo merge requests (MRs !2 and !3 had intentional defects that passed CI):
+              </p>
+              <div class="demo-links">
+                <a class="demo-mr-link" href="https://gitlab.nuculabs.dev/dnutiu/reviewbuddy/-/merge_requests/1" rel="noopener">
+                  MR !1 · Clean review
+                </a>
+                <a class="demo-mr-link" href="https://gitlab.nuculabs.dev/dnutiu/reviewbuddy/-/merge_requests/2" rel="noopener">
+                  MR !2 · High severity
+                </a>
+                <a class="demo-mr-link" href="https://gitlab.nuculabs.dev/dnutiu/reviewbuddy/-/merge_requests/3" rel="noopener">
+                  MR !3 · 8 inline findings
+                </a>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bento Features -->
+    <section id="features" class="section section-surface">
+      <div class="container">
+        <div class="section-header centered" data-reveal>
+          <p class="eyebrow">Designed for Real Teams</p>
+          <h2 class="section-title">Everything a self-hosted reviewer needs. Nothing you have to babysit.</h2>
+          <p class="section-lead">
+            Built in Python 3.15 with clean onion architecture, persistent SQLite queuing, and
+            read-only source inspection.
+          </p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="card card-interactive bento-span-7" data-reveal>
+            <div class="card-icon mint" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                <path d="M12 3 4 7v6c0 5 3.4 7.8 8 8 4.6-.2 8-3 8-8V7l-8-4Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+                <path d="m9.2 12.2 2 2 4-4.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </div>
+            <h3>Read-only checkout. Zero untrusted code execution.</h3>
+            <p>
+              ReviewBuddy fetches <code>refs/merge-requests/&lt;iid&gt;/head</code> into a detached Git
+              worktree backed by a persistent project clone. Its repository tools —
+              <code>read_file</code>, <code>list_files</code>, and <code>read_patch</code> — inspect
+              tracked Git blobs without ever running project code or build scripts.
+            </p>
+            <ul class="bento-list">
+              <li>Treats MR metadata, diffs, and prior comments as untrusted evidence</li>
+              <li>Fork merge requests work seamlessly via target project refs</li>
+              <li>Automatic daily clone cleanup at 03:00 UTC after 30 days of inactivity</li>
+            </ul>
+          </article>
+
+          <article class="card card-interactive bento-span-5 reveal-d1" data-reveal>
+            <div class="card-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                <path d="M4 12a8 8 0 0 1 13.7-5.6M20 12a8 8 0 0 1-13.7 5.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                <path d="M18 3v4h-4M6 21v-4h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </div>
+            <h3>Polling by default. Webhooks when ready.</h3>
+            <p>
+              Start in minutes behind any corporate firewall with zero inbound ports exposed. Polling
+              discovers open, non-draft MRs across projects your service account can access, or switch
+              to <code>gitlab.mode: webhook</code> for instant event delivery.
+            </p>
+          </article>
+
+          <article class="card card-interactive bento-span-4" data-reveal>
+            <div class="card-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                <rect x="3" y="4" width="18" height="5" rx="1.5" stroke="currentColor" stroke-width="1.8"/>
+                <rect x="3" y="11" width="18" height="5" rx="1.5" stroke="currentColor" stroke-width="1.8"/>
+                <path d="M7 20h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+              </svg>
+            </div>
+            <h3>Chunked large diffs</h3>
+            <p>
+              Oversized MRs split cleanly into bounded parts sized from <code>model.context_tokens</code>
+              (up to 10 parts per MR and 2 MB per file), carrying a concise digest of prior findings across chunks.
+            </p>
+          </article>
+
+          <article class="card card-interactive bento-span-4 reveal-d1" data-reveal>
+            <div class="card-icon mint" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                <circle cx="6.5" cy="7" r="2.5" stroke="currentColor" stroke-width="1.8"/>
+                <circle cx="17.5" cy="7" r="2.5" stroke="currentColor" stroke-width="1.8"/>
+                <circle cx="12" cy="17.5" r="2.5" stroke="currentColor" stroke-width="1.8"/>
+                <path d="M8.5 8.8 10.7 15M15.5 8.8 13.3 15M9 7h6" stroke="currentColor" stroke-width="1.6"/>
+              </svg>
+            </div>
+            <h3>Cross-MR compatibility reports</h3>
+            <p>
+              Link up to eight companion MRs (like <code>backend!87</code> or
+              <code>platform/api!42</code>) in an MR description to catch API, schema, and contract
+              mismatches across repositories before merging.
+            </p>
+          </article>
+
+          <article class="card card-interactive bento-span-4 reveal-d2" data-reveal>
+            <div class="card-icon amber" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                <path d="M12 4v16M4 12h16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8"/>
+              </svg>
+            </div>
+            <h3>MCP servers &amp; custom skills</h3>
+            <p>
+              Attach Jira, Brave Search, or internal business-rule MCP servers, and drop your team's
+              conventions into <code>skills/custom/</code> without rebuilding the container image.
+            </p>
+          </article>
+
+          <article class="card card-interactive bento-span-6" data-reveal>
+            <div class="card-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                <path d="M4 7.5C4 5.6 7.6 4 12 4s8 1.6 8 3.5S16.4 11 12 11 4 9.4 4 7.5Z" stroke="currentColor" stroke-width="1.8"/>
+                <path d="M4 12.5C4 14.4 7.6 16 12 16s8-1.6 8-3.5M4 7.5v9C4 18.4 7.6 20 12 20s8-1.6 8-3.5v-9" stroke="currentColor" stroke-width="1.8"/>
+              </svg>
+            </div>
+            <h3>Crash-safe SQLite queue &amp; project memory</h3>
+            <p>
+              A single coordinator manages up to 10 concurrent worker processes (5 per project by default)
+              while serializing jobs for the same MR. Failed reviews retry with exponential backoff up to
+              6 times, and <code>memory.sqlite3</code> gives Agno historical verdict context per project.
+            </p>
+          </article>
+
+          <article class="card card-interactive bento-span-6 reveal-d1" data-reveal>
+            <div class="card-icon mint" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                <path d="M5 12h4l2-5 3 10 2-5h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </div>
+            <h3>Formally verified with Lean 4 &amp; TLA+</h3>
+            <p>
+              Review approval gating, changed-line validation, and deduplication are proven in
+              <code>ReviewPolicy.lean</code>. Queue concurrency, crash recovery, and publication markers
+              are model-checked in TLA+ and replayed in Python integration tests.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Educative 5-Stage Pipeline -->
+    <section id="how-it-works" class="section">
+      <div class="container">
+        <div class="section-header" data-reveal>
+          <p class="eyebrow">How It Works</p>
+          <h2 class="section-title">From push to inline thread in five deterministic stages.</h2>
+          <p class="section-lead">
+            Understanding the review lifecycle makes tuning concurrency, context limits, and
+            approvals effortless.
+          </p>
+        </div>
+
+        <ol class="pipeline">
+          <li class="pipeline-step" data-reveal>
+            <span class="step-num">1</span>
+            <h3>Discover</h3>
+            <p>
+              Polling scans open, non-draft MRs every 60s (or GitLab webhooks deliver MR events
+              instantly) and deduplicates revisions in SQLite.
+            </p>
+          </li>
+
+          <li class="pipeline-step reveal-d1" data-reveal>
+            <span class="step-num">2</span>
+            <h3>Checkout</h3>
+            <p>
+              A worker verifies PAT access, fetches the MR ref, and checks out the exact commit SHA
+              into an isolated detached Git worktree.
+            </p>
+          </li>
+
+          <li class="pipeline-step reveal-d2" data-reveal>
+            <span class="step-num">3</span>
+            <h3>Analyze</h3>
+            <p>
+              The Agno agent loads built-in &amp; custom skills, reads relevant callers/tests via
+              read-only Git tools, and calls configured MCP servers.
+            </p>
+          </li>
+
+          <li class="pipeline-step reveal-d3" data-reveal>
+            <span class="step-num">4</span>
+            <h3>Validate &amp; Publish</h3>
+            <p>
+              Findings are validated against the live revision, saved in <code>review_chunks</code>,
+              and posted with hidden idempotency markers.
+            </p>
+          </li>
+
+          <li class="pipeline-step reveal-d4" data-reveal>
+            <span class="step-num">5</span>
+            <h3>Remember</h3>
+            <p>
+              If clean and complete, optional <code>auto_approve</code> approves the exact SHA and
+              project memory records the outcome for future MRs.
+            </p>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <!-- Built-in Skills -->
+    <section class="section section-surface">
+      <div class="container">
+        <div class="section-header" data-reveal>
+          <p class="eyebrow">Built-in Expertise</p>
+          <h2 class="section-title">Three focused review skills out of the box.</h2>
+          <p class="section-lead">
+            Every review loads structured Agno skills from <code>skills/reviewbuddy-skills/</code>.
+            Override any skill or add your own team guidelines under <code>skills/custom/</code>.
+          </p>
+        </div>
+
+        <div class="grid-3">
+          <article class="card" data-reveal>
+            <span class="badge blue card-badge">review-correctness</span>
+            <h3>Behavioral &amp; concurrency bugs</h3>
+            <p>
+              Compares base and head contracts across callers and tests. Walks empty inputs,
+              boundaries, ordering, cancellation, retry idempotency, and partial failures.
+            </p>
+          </article>
+
+          <article class="card reveal-d1" data-reveal>
+            <span class="badge mint card-badge">review-security</span>
+            <h3>Defensive security boundaries</h3>
+            <p>
+              Audits authorization across tenants and projects, input validation, contextual escaping,
+              and credential handling — reporting defensive fixes without exploit payloads.
+            </p>
+          </article>
+
+          <article class="card reveal-d2" data-reveal>
+            <span class="badge card-badge">review-compatibility</span>
+            <h3>APIs, schemas &amp; rollouts</h3>
+            <p>
+              Traces omitted fields, defaults, serialized formats, and database migrations across
+              staggered rollouts, rollbacks, and restarts after partial completion.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 10 Providers Preview -->
+    <section class="section">
+      <div class="container centered-block">
+        <div class="section-header centered" data-reveal>
+          <p class="eyebrow">Model Agnostic</p>
+          <h2 class="section-title">Bring your preferred cloud or local model.</h2>
+          <p class="section-lead">
+            Switch between 10 native providers in <code>configuration.yaml</code> or override at
+            deploy time with <code>MODEL__PROVIDER</code> and <code>MODEL__ID</code>.
+          </p>
+        </div>
+
+        <div class="provider-pills" data-reveal>
+          <a class="provider-pill" href="providers.html#openai">OpenAI</a>
+          <a class="provider-pill" href="providers.html#anthropic">Anthropic</a>
+          <a class="provider-pill" href="providers.html#google">Google Gemini</a>
+          <a class="provider-pill" href="providers.html#deepseek">DeepSeek</a>
+          <a class="provider-pill" href="providers.html#ollama">Ollama (Local)</a>
+          <a class="provider-pill" href="providers.html#mistral">Mistral</a>
+          <a class="provider-pill" href="providers.html#xai">xAI</a>
+          <a class="provider-pill" href="providers.html#aws-bedrock">AWS Bedrock</a>
+          <a class="provider-pill" href="providers.html#openrouter">OpenRouter</a>
+          <a class="provider-pill" href="providers.html#azure-openai">Azure OpenAI</a>
+        </div>
+
+        <a class="btn btn-primary" href="providers.html">
+          Open Interactive Provider Configurator
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path d="M3.5 8h9m0 0-3.5-3.5M12.5 8 9 11.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </a>
+      </div>
+    </section>
+
+    <!-- Bottom CTA -->
+    <section class="section section-tight">
+      <div class="container">
+        <div class="cta-banner" data-reveal>
+          <div>
+            <h2>Ready for your first automated review?</h2>
+            <p>
+              Launch ReviewBuddy locally with Docker Compose in four minutes — no open ports,
+              no webhook setup required.
+            </p>
+          </div>
+          <div class="btn-row">
+            <a class="btn btn-primary" href="guide.html">Start the User Guide</a>
+            <a class="btn btn-secondary" href="providers.html">Pick a Provider</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <a class="site-brand" href="index.html">
+            <img src="assets/reviewbuddy-logo.png" alt="" width="26" height="26">
+            <span>ReviewBuddy</span>
+          </a>
+          <p class="footer-brand-note">
+            Self-hosted GitLab merge request reviewer powered by Agno, built for precision,
+            safety, and developer trust.
+          </p>
+        </div>
+
+        <div class="footer-col">
+          <h2>Documentation</h2>
+          <ul>
+            <li><a href="index.html">Overview</a></li>
+            <li><a href="guide.html">User Guide</a></li>
+            <li><a href="guide.html#modes">Polling &amp; Webhooks</a></li>
+            <li><a href="guide.html#configuration">Configuration Reference</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h2>Extensibility</h2>
+          <ul>
+            <li><a href="providers.html">Model Providers</a></li>
+            <li><a href="guide.html#skills">Custom Review Skills</a></li>
+            <li><a href="guide.html#mcp">MCP Servers</a></li>
+            <li><a href="guide.html#compatibility">Cross-MR Compatibility</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h2>Project</h2>
+          <ul>
+            <li><a href="https://github.com/dnutiu/ReviewBuddy" rel="noopener">GitHub Repository</a></li>
+            <li><a href="guide.html#kubernetes">Kubernetes Deployment</a></li>
+            <li><a href="guide.html#architecture">Architecture &amp; Verification</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <span>ReviewBuddy · Python 3.15 · Agno · GitLab</span>
+        <span>Built for self-hosted engineering teams.</span>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

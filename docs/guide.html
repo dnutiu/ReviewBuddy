@@ -1,0 +1,818 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const s = localStorage.getItem("color-scheme");
+      if (s === "light" || s === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = s;
+      }
+    } catch {}
+  </script>
+  <title>User Guide | ReviewBuddy</title>
+  <meta name="description" content="Step-by-step guide to deploying and configuring ReviewBuddy on GitLab with Docker Compose, webhooks, custom skills, MCP servers, cross-MR compatibility, and Kubernetes.">
+  <link rel="icon" type="image/png" href="assets/reviewbuddy-logo.png">
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="site-brand" href="index.html">
+        <img src="assets/reviewbuddy-logo.png" alt="" width="30" height="30">
+        <span>ReviewBuddy</span>
+      </a>
+
+      <div class="header-controls">
+        <nav class="site-nav" aria-label="Primary">
+          <button
+            class="menu-button"
+            type="button"
+            popovertarget="site-menu"
+            popovertargetaction="toggle"
+            aria-controls="site-menu"
+          >
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none">
+              <path d="M2.5 4.25h11M2.5 8h11M2.5 11.75h11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+            <span>Menu</span>
+          </button>
+
+          <ul id="site-menu" class="site-menu" popover="auto">
+            <li><a href="index.html">Overview</a></li>
+            <li><a href="guide.html" aria-current="page">User Guide</a></li>
+            <li><a href="providers.html">Providers</a></li>
+            <li><a href="guide.html#architecture">Architecture</a></li>
+            <li><a href="https://github.com/dnutiu/ReviewBuddy" rel="noopener">GitHub</a></li>
+          </ul>
+        </nav>
+
+        <button class="theme-toggle" type="button" data-theme-toggle>
+          <span class="theme-option-dark">
+            <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none">
+              <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="visually-hidden">Switch to dark theme</span>
+          </span>
+          <span class="theme-option-light">
+            <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none">
+              <circle cx="12" cy="12" r="4.2" stroke="currentColor" stroke-width="1.8"/>
+              <path d="M12 2.5v2.2M12 19.3v2.2M4.7 4.7l1.6 1.6M17.7 17.7l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.7 19.3l1.6-1.6M17.7 6.3l1.6-1.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+            <span class="visually-hidden">Switch to light theme</span>
+          </span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="page-hero">
+      <div class="container">
+        <p class="eyebrow">User Guide</p>
+        <h1 id="main-content" class="page-title" tabindex="-1">Deploy and tailor ReviewBuddy for your GitLab team.</h1>
+        <p class="section-lead">
+          Start with a zero-port Docker Compose run in minutes, then layer on webhooks, custom team
+          skills, MCP tools, cross-MR compatibility reports, and Kubernetes manifests when you are ready.
+        </p>
+      </div>
+    </section>
+
+    <div class="container docs-layout">
+      <aside class="docs-sidebar" aria-label="On this page">
+        <p class="sidebar-title">On this page</p>
+        <nav aria-label="User guide sections">
+          <ul class="sidebar-nav">
+            <li><a href="#quickstart" class="is-active">1. Docker Quickstart</a></li>
+            <li><a href="#modes">2. Polling vs Webhooks</a></li>
+            <li><a href="#skills">3. Custom Review Skills</a></li>
+            <li><a href="#mcp">4. Connect MCP Servers</a></li>
+            <li><a href="#compatibility">5. Cross-MR Compatibility</a></li>
+            <li><a href="#kubernetes">6. Deploy &amp; Run Options</a></li>
+            <li><a href="#configuration">7. Configuration Reference</a></li>
+            <li><a href="#architecture">8. Architecture &amp; Proofs</a></li>
+          </ul>
+        </nav>
+      </aside>
+
+      <div class="docs-content">
+        <!-- 1. Quickstart -->
+        <section id="quickstart" class="doc-section">
+          <h2>1. Quickstart with Docker Compose</h2>
+          <p>
+            The fastest way to evaluate ReviewBuddy is Docker Compose in <strong>polling mode</strong>.
+            It uses the checked-in <code>configuration.yaml</code>, polls GitLab every 60 seconds,
+            makes only outbound HTTPS requests, and publishes no host ports.
+          </p>
+
+          <ol class="step-list">
+            <li class="step-card">
+              <div class="step-card-header">
+                <span class="step-num">1</span>
+                <h3>Create a GitLab service account &amp; token</h3>
+              </div>
+              <p>
+                Create a dedicated GitLab service account (or bot user on installations without service
+                accounts) and add it to your test project with the <strong>Developer</strong> role.
+                Generate a personal access token (PAT) with the <code>api</code> scope. ReviewBuddy uses
+                this single token for both Git-over-HTTPS clones and GitLab API calls.
+              </p>
+              <div class="callout mint">
+                <svg class="callout-icon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none">
+                  <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/>
+                  <path d="M12 8.2v.4M12 11.5v4.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <strong>Start with one test project</strong>
+                  <p>
+                    By default, polling scans open, non-draft MRs in every active project where the
+                    service account is a member. Grant access to a single project first, or restrict
+                    scope with <code>gitlab.poll_project_ids</code>.
+                  </p>
+                </div>
+              </div>
+            </li>
+
+            <li class="step-card">
+              <div class="step-card-header">
+                <span class="step-num">2</span>
+                <h3>Create your <code>.env</code> file</h3>
+              </div>
+              <p>
+                Copy the example file from the repository root. Both Git and Docker builds ignore
+                <code>.env</code> so credentials never leak into images or commits.
+              </p>
+
+              <div class="code-window">
+                <div class="code-bar">
+                  <div class="code-bar-left">
+                    <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                    <span class="code-filename">Terminal</span>
+                  </div>
+                  <button class="copy-btn" type="button" data-copy><span class="copy-label">Copy</span></button>
+                </div>
+                <pre><code>test -f .env || cp .env.example .env</code></pre>
+              </div>
+
+              <p>
+                Fill in your GitLab instance HTTPS URL (without a project path or <code>/api/v4</code>),
+                the service account token, and your chosen model provider credentials. Need another provider?
+                Use the <a href="providers.html">interactive Provider Configurator</a>.
+              </p>
+
+              <div class="code-window">
+                <div class="code-bar">
+                  <div class="code-bar-left">
+                    <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                    <span class="code-filename">.env</span>
+                  </div>
+                  <button class="copy-btn" type="button" data-copy><span class="copy-label">Copy</span></button>
+                </div>
+                <pre><code>GITLAB_URL=https://gitlab.example.com
+GITLAB_TOKEN=your_gitlab_personal_access_token
+
+# Match the provider in configuration.yaml (or override with MODEL__PROVIDER &amp; MODEL__ID)
+MODEL__PROVIDER=openai
+MODEL__ID=gpt-6-luna
+OPENAI_API_KEY=your_openai_api_key</code></pre>
+              </div>
+            </li>
+
+            <li class="step-card">
+              <div class="step-card-header">
+                <span class="step-num">3</span>
+                <h3>Start ReviewBuddy</h3>
+              </div>
+              <p>
+                Build and start the container. Logs stream to your terminal showing the initial scan and
+                queued jobs.
+              </p>
+
+              <div class="code-window">
+                <div class="code-bar">
+                  <div class="code-bar-left">
+                    <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                    <span class="code-filename">Terminal</span>
+                  </div>
+                  <button class="copy-btn" type="button" data-copy><span class="copy-label">Copy</span></button>
+                </div>
+                <pre><code>docker compose up --build</code></pre>
+              </div>
+            </li>
+
+            <li class="step-card">
+              <div class="step-card-header">
+                <span class="step-num">4</span>
+                <h3>Open a merge request &amp; watch the review arrive</h3>
+              </div>
+              <p>
+                Create an open, non-draft MR in your test project. ReviewBuddy scans on startup and again
+                every 60 seconds. Once complete, you will see inline threads anchored to changed lines,
+                optional <strong>Apply suggestion</strong> code replacements, and a commit-pinned summary.
+                Push another commit to see ReviewBuddy automatically review the new revision.
+              </p>
+              <p>
+                Press <code>Ctrl+C</code> to stop and run <code>docker compose down</code> to remove the
+                container. The named <code>reviewbuddy-data</code> volume preserves the SQLite queue,
+                project memory, and Git clone cache between restarts.
+              </p>
+            </li>
+          </ol>
+        </section>
+
+        <!-- 2. Polling vs Webhooks -->
+        <section id="modes" class="doc-section">
+          <h2>2. Polling vs Webhook Mode</h2>
+          <p>
+            ReviewBuddy supports two discovery mechanisms. Choose <strong>polling</strong> when you want
+            zero inbound firewall changes, or <strong>webhooks</strong> for instant review queueing on
+            every push, reopen, target-branch change, or draft toggle.
+          </p>
+
+          <div class="tabs-wrap" data-tabs>
+            <div class="tablist" role="tablist" aria-label="GitLab discovery modes">
+              <button type="button" role="tab" id="tab-polling" aria-selected="true" data-tab-target="panel-polling">
+                Polling Mode (Default)
+              </button>
+              <button type="button" role="tab" id="tab-webhook" aria-selected="false" data-tab-target="panel-webhook">
+                Webhook Mode
+              </button>
+            </div>
+
+            <div class="tab-panels">
+              <div id="panel-polling" role="tabpanel" aria-labelledby="tab-polling">
+                <div class="tab-panel-body">
+                  <p>
+                    Runs an immediate scan at startup and repeats every <code>poll_interval_seconds</code>.
+                    Each ready diff SHA is queued once, even across container restarts. Health checks stay
+                    on loopback (<code>127.0.0.1</code>) and no host port is published.
+                  </p>
+
+                  <div class="code-window">
+                    <div class="code-bar">
+                      <div class="code-bar-left">
+                        <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                        <span class="code-filename">configuration.yaml</span>
+                      </div>
+                      <button class="copy-btn" type="button" data-copy><span class="copy-label">Copy</span></button>
+                    </div>
+                    <pre><code>gitlab:
+  url: https://gitlab.example.com
+  mode: polling
+  poll_interval_seconds: 60
+  # Leave empty to discover all active projects the service account belongs to,
+  # or list specific numeric GitLab project IDs:
+  poll_project_ids: []</code></pre>
+                  </div>
+                </div>
+              </div>
+
+              <div id="panel-webhook" role="tabpanel" aria-labelledby="tab-webhook" hidden="until-found">
+                <div class="tab-panel-body">
+                  <p>
+                    Expose ReviewBuddy over HTTPS and point GitLab project or group webhooks
+                    (<strong>Merge request events</strong>) to
+                    <code>https://&lt;reviewbuddy-host&gt;/webhooks/gitlab</code> with your
+                    <code>GITLAB_WEBHOOK_TOKEN</code> as the secret token.
+                  </p>
+
+                  <div class="code-window">
+                    <div class="code-bar">
+                      <div class="code-bar-left">
+                        <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                        <span class="code-filename">configuration.yaml</span>
+                      </div>
+                      <button class="copy-btn" type="button" data-copy><span class="copy-label">Copy</span></button>
+                    </div>
+                    <pre><code>gitlab:
+  url: https://gitlab.example.com
+  mode: webhook</code></pre>
+                  </div>
+
+                  <div class="code-window">
+                    <div class="code-bar">
+                      <div class="code-bar-left">
+                        <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                        <span class="code-filename">Terminal (Compose with webhook overlay)</span>
+                      </div>
+                      <button class="copy-btn" type="button" data-copy><span class="copy-label">Copy</span></button>
+                    </div>
+                    <pre><code># Ensure GITLAB_WEBHOOK_TOKEN is set in .env, then publish port 8000:
+docker compose -f compose.yaml -f compose.webhook.yaml up --build -d</code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="callout">
+            <svg class="callout-icon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none">
+              <path d="m9 12 2 2 4-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+              <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/>
+            </svg>
+            <div>
+              <strong>Automatic approval safeguards</strong>
+              <p>
+                Set <code>review.auto_approve: true</code> to approve clean, complete reviews. ReviewBuddy
+                sends the exact reviewed commit SHA to GitLab's approvals API. Enable GitLab's
+                <em>Reset approvals on push</em> so approvals apply only to the latest revision. Binary files,
+                Git LFS changes, unavailable diffs, or review limits automatically suppress approval.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. Custom Review Skills -->
+        <section id="skills" class="doc-section">
+          <h2>3. Add Custom Review Skills</h2>
+          <p>
+            ReviewBuddy ships three built-in skills in <code>skills/reviewbuddy-skills/</code>
+            (<code>review-correctness</code>, <code>review-security</code>, and
+            <code>review-compatibility</code>). Teach the reviewer your own engineering standards by
+            creating a folder per skill under <code>skills/custom/</code>.
+          </p>
+
+          <div class="code-window">
+            <div class="code-bar">
+              <div class="code-bar-left">
+                <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                <span class="code-filename">skills/custom/review-api-conventions/SKILL.md</span>
+              </div>
+              <button class="copy-btn" type="button" data-copy><span class="copy-label">Copy</span></button>
+            </div>
+            <pre><code>---
+name: review-api-conventions
+description: Check API changes against the team's response conventions.
+---
+
+Check that new list endpoints follow the pagination convention used by adjacent
+endpoints and return cursor tokens consistently across empty pages.</code></pre>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <h3>Live reloading, zero rebuilds</h3>
+              <p>
+                Compose mounts <code>./skills/custom</code> read-only at <code>/etc/reviewbuddy/skills</code>.
+                ReviewBuddy loads skills per review, so edits take effect immediately without rebuilding the
+                image. Use a unique <code>name</code> (matching the folder) to add a skill, or reuse a
+                built-in name to override it.
+              </p>
+            </div>
+
+            <div class="card">
+              <h3>Custom directory &amp; trust model</h3>
+              <p>
+                Set <code>REVIEWBUDDY_SKILLS_DIR=./my-review-skills</code> in <code>.env</code> (or mount
+                at <code>/etc/reviewbuddy/skills</code> in Kubernetes). Mount skills only from trusted
+                sources, because Agno can execute helper scripts bundled with a skill.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. MCP Servers -->
+        <section id="mcp" class="doc-section">
+          <h2>4. Connect MCP Servers</h2>
+          <p>
+            Give ReviewBuddy external context — such as Jira acceptance criteria, API docs, or internal
+            business-rule validators — by declaring named servers under <code>mcp_servers</code> in
+            <code>configuration.yaml</code> and restarting the service. Server names must start with a
+            lowercase letter and contain only lowercase letters, digits, and hyphens.
+          </p>
+
+          <div class="code-window">
+            <div class="code-bar">
+              <div class="code-bar-left">
+                <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                <span class="code-filename">configuration.yaml</span>
+              </div>
+              <button class="copy-btn" type="button" data-copy><span class="copy-label">Copy</span></button>
+            </div>
+            <pre><code>mcp_servers:
+  atlassian:
+    transport: streamable-http
+    url: https://mcp.atlassian.com/v2/mcp
+    headers:
+      Authorization: 'Bearer ${ATLASSIAN_MCP_API_KEY}'
+    include_tools:
+      - getAccessibleAtlassianResources
+      - getJiraIssue
+
+  web-search:
+    transport: stdio
+    command: npx
+    args: ['-y', '@brave/brave-search-mcp-server', '--transport', 'stdio']
+    env:
+      BRAVE_API_KEY: '${BRAVE_API_KEY}'
+    include_tools: [brave_web_search]
+    timeout_seconds: 30
+
+  business-rules:
+    transport: streamable-http # or "sse" for legacy SSE endpoints
+    url: https://rules.example.com/mcp
+    headers:
+      Authorization: 'Bearer ${BUSINESS_MCP_TOKEN}'
+    include_tools: [get_business_rule, validate_business_rule]</code></pre>
+          </div>
+
+          <div class="callout amber">
+            <svg class="callout-icon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none">
+              <path d="M12 3.8 21 19.5H3L12 3.8Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+              <path d="M12 10v4M12 16.8v.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+            <div>
+              <strong>Security &amp; runtime notes for MCP</strong>
+              <p>
+                Keep tokens out of YAML — <code>${VARIABLE}</code> values expand from the ReviewBuddy process
+                environment (declare them in a Compose override or Kubernetes Secret). Prefer read-only
+                service accounts and explicit <code>include_tools</code> allowlists. Note that the default
+                Docker image does not include Node.js/<code>npx</code>; run Node-based servers over
+                <code>streamable-http</code> in a sibling container. MCP calls share
+                <code>review.max_tool_calls</code> with repository tools and default to a 15-second timeout.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. Cross-MR Compatibility -->
+        <section id="compatibility" class="doc-section">
+          <h2>5. Cross-MR Compatibility Reviews</h2>
+          <p>
+            When a feature spans multiple repositories (for example, an API contract change in
+            <code>platform/backend</code> and a consumer update in <code>frontend</code>), link the related
+            MRs anywhere in the description of the MR that should receive the compatibility report.
+          </p>
+          <p>
+            ReviewBuddy recognizes GitLab shorthand (<code>!42</code>, <code>backend!87</code> in the same
+            namespace, <code>platform/backend!87</code>) as well as full merge request URLs — up to
+            <strong>eight companions</strong> per report. It inspects all pinned diffs and source files
+            together and posts a single advisory compatibility report citing both sides of any mismatch.
+          </p>
+
+          <div class="code-window">
+            <div class="code-bar">
+              <div class="code-bar-left">
+                <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                <span class="code-filename">configuration.yaml (Cross-project trust groups)</span>
+              </div>
+              <button class="copy-btn" type="button" data-copy><span class="copy-label">Copy</span></button>
+            </div>
+            <pre><code>review:
+  compatibility:
+    # Projects listed together in a group may share evidence bidirectionally.
+    # Order does not matter; give the service account access to every project.
+    allowed_project_groups:
+      - [42, 84, 105, 117, 129]
+      - [210, 225]</code></pre>
+          </div>
+
+          <p>
+            In polling mode, ReviewBuddy automatically refreshes explicitly linked companions even if their
+            projects are not in <code>poll_project_ids</code>. In webhook mode, enable merge request events
+            on every participating project so pushes and retargets refresh the report. Removing the MR links
+            marks the report inactive.
+          </p>
+        </section>
+
+        <!-- 6. Deploy & Run Options -->
+        <section id="kubernetes" class="doc-section">
+          <h2>6. Deployment Options</h2>
+          <p>
+            Run ReviewBuddy via Docker Compose, deploy to Kubernetes using the included manifests in
+            <code>deploy/</code>, or run locally on macOS/Linux with <code>uv</code>.
+          </p>
+
+          <div class="tabs-wrap" data-tabs>
+            <div class="tablist" role="tablist" aria-label="Deployment methods">
+              <button type="button" role="tab" id="tab-k8s" aria-selected="true" data-tab-target="panel-k8s">
+                Kubernetes
+              </button>
+              <button type="button" role="tab" id="tab-docker" aria-selected="false" data-tab-target="panel-docker">
+                Plain Docker
+              </button>
+              <button type="button" role="tab" id="tab-local" aria-selected="false" data-tab-target="panel-local">
+                Local Development
+              </button>
+            </div>
+
+            <div class="tab-panels">
+              <div id="panel-k8s" role="tabpanel" aria-labelledby="tab-k8s">
+                <div class="tab-panel-body">
+                  <p>
+                    Build and push the image to your registry, update the image reference in
+                    <code>deploy/kubernetes.yaml</code>, create a <code>reviewbuddy-secrets</code> Secret
+                    with <code>GITLAB_TOKEN</code> and your provider key (plus <code>GITLAB_WEBHOOK_TOKEN</code>
+                    for webhook mode), and apply the ConfigMap and Deployment.
+                  </p>
+
+                  <div class="code-window">
+                    <div class="code-bar">
+                      <div class="code-bar-left">
+                        <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                        <span class="code-filename">Terminal (Kubernetes)</span>
+                      </div>
+                      <button class="copy-btn" type="button" data-copy><span class="copy-label">Copy</span></button>
+                    </div>
+                    <pre><code>kubectl create configmap reviewbuddy-config \
+  --from-file=config.yaml=configuration.yaml
+
+kubectl apply -f deploy/kubernetes.yaml
+
+# Optional: expose the HTTP Service when gitlab.mode is "webhook"
+kubectl apply -f deploy/webhook-service.yaml</code></pre>
+                  </div>
+
+                  <p>
+                    Keep <strong>one replica per persistent volume</strong> (<code>strategy: Recreate</code>).
+                    That replica owns the SQLite queue at <code>/data</code> and scales concurrency internally
+                    using a <code>ProcessPoolExecutor</code>. Restart the deployment after updating the
+                    ConfigMap or Secret.
+                  </p>
+                </div>
+              </div>
+
+              <div id="panel-docker" role="tabpanel" aria-labelledby="tab-docker" hidden="until-found">
+                <div class="tab-panel-body">
+                  <p>
+                    The container runs as non-root <strong>UID/GID 10001</strong>. Ensure that user has write
+                    access to the persistent <code>/data</code> mount. Provide <code>/data/config.yaml</code>
+                    or mount your YAML separately and set <code>REVIEWBUDDY_CONFIG</code>.
+                  </p>
+
+                  <div class="code-window">
+                    <div class="code-bar">
+                      <div class="code-bar-left">
+                        <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                        <span class="code-filename">Terminal (Docker)</span>
+                      </div>
+                      <button class="copy-btn" type="button" data-copy><span class="copy-label">Copy</span></button>
+                    </div>
+                    <pre><code>docker build -t reviewbuddy:local .
+docker run --rm \
+  -e GITLAB_TOKEN="$GITLAB_TOKEN" \
+  -e OPENAI_API_KEY="$OPENAI_API_KEY" \
+  -e REVIEWBUDDY_CONFIG=/etc/reviewbuddy/config.yaml \
+  -e REVIEWBUDDY_SKILLS_DIR=/etc/reviewbuddy/skills \
+  -v reviewbuddy-data:/data \
+  -v "$(pwd)/configuration.yaml:/etc/reviewbuddy/config.yaml:ro" \
+  -v "$(pwd)/skills/custom:/etc/reviewbuddy/skills:ro" \
+  reviewbuddy:local</code></pre>
+                  </div>
+                </div>
+              </div>
+
+              <div id="panel-local" role="tabpanel" aria-labelledby="tab-local" hidden="until-found">
+                <div class="tab-panel-body">
+                  <p>
+                    Requires Python 3.15, Git, and <code>uv</code>. Local state defaults to <code>./data</code>
+                    and can be redirected with <code>REVIEWBUDDY_DATA_DIR</code>, <code>REVIEWBUDDY_PORT</code>
+                    (default <code>8000</code>), and <code>REVIEWBUDDY_HOST</code> (webhook mode).
+                  </p>
+
+                  <div class="code-window">
+                    <div class="code-bar">
+                      <div class="code-bar-left">
+                        <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                        <span class="code-filename">Terminal (Local with uv)</span>
+                      </div>
+                      <button class="copy-btn" type="button" data-copy><span class="copy-label">Copy</span></button>
+                    </div>
+                    <pre><code>uv sync --locked
+export GITLAB_TOKEN="your_gitlab_personal_access_token"
+export OPENAI_API_KEY="your_openai_api_key"
+REVIEWBUDDY_CONFIG=configuration.yaml uv run --locked reviewbuddy</code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 7. Configuration Reference -->
+        <section id="configuration" class="doc-section">
+          <h2>7. Configuration Reference</h2>
+          <p>
+            Non-secret settings live in <code>configuration.yaml</code> and are validated strictly by
+            Pydantic Settings (<code>extra="forbid"</code>). Any nested key can be overridden via environment
+            variables using double underscores (<code>__</code>), for example
+            <code>MODEL__PROVIDER</code> or <code>REVIEW__REPOSITORY_RETENTION_DAYS</code>.
+          </p>
+
+          <div class="table-scroll">
+            <table class="data-table">
+              <caption>Core <code>configuration.yaml</code> keys, defaults, validation bounds, and environment overrides</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Setting</th>
+                  <th scope="col">Default / Range</th>
+                  <th scope="col">Env Override</th>
+                  <th scope="col">Purpose</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row"><code>gitlab.url</code></th>
+                  <td>Required HTTPS URL</td>
+                  <td><code>GITLAB__URL</code> (or <code>GITLAB_URL</code> in Compose)</td>
+                  <td>Base GitLab instance URL without credentials or <code>/api/v4</code>.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>gitlab.mode</code></th>
+                  <td><code>polling</code> | <code>webhook</code></td>
+                  <td><code>GITLAB__MODE</code></td>
+                  <td>Selects outbound polling scans or inbound webhook delivery.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>gitlab.poll_interval_seconds</code></th>
+                  <td><code>60</code> (&gt; 0)</td>
+                  <td><code>GITLAB__POLL_INTERVAL_SECONDS</code></td>
+                  <td>Delay between polling scans after the initial startup scan.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>gitlab.poll_project_ids</code></th>
+                  <td><code>[]</code></td>
+                  <td><code>GITLAB__POLL_PROJECT_IDS</code></td>
+                  <td>Empty discovers all accessible projects; otherwise limits polling to listed IDs.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>model.provider</code> / <code>model.id</code></th>
+                  <td>Required (<a href="providers.html">10 providers</a>)</td>
+                  <td><code>MODEL__PROVIDER</code>, <code>MODEL__ID</code></td>
+                  <td>Selects the LLM adapter and model or deployment identifier.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>model.reasoning_effort</code></th>
+                  <td><code>null</code> (<code>low</code> | <code>medium</code> | <code>high</code>)</td>
+                  <td><code>MODEL__REASONING_EFFORT</code></td>
+                  <td>Reasoning depth for OpenAI, Anthropic, Google, DeepSeek, xAI, OpenRouter, Azure.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>model.context_tokens</code></th>
+                  <td><code>null</code> (&gt; 0)</td>
+                  <td><code>MODEL__CONTEXT_TOKENS</code></td>
+                  <td>Sizes diff chunks, passes <code>num_ctx</code> to Ollama, and fails fast on oversized prompts.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>model.max_output_tokens</code></th>
+                  <td><code>null</code> (&gt; 0)</td>
+                  <td><code>MODEL__MAX_OUTPUT_TOKENS</code></td>
+                  <td>Caps model response tokens (defaults to 393,216 on DeepSeek).</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>model.timeout_seconds</code></th>
+                  <td><code>90</code> (0 &lt; t &le; 300)</td>
+                  <td><code>MODEL__TIMEOUT_SECONDS</code></td>
+                  <td>Per-request model timeout (raise to <code>180</code> for local Ollama models).</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>review.auto_approve</code></th>
+                  <td><code>false</code> (<code>true</code> in sample YAML)</td>
+                  <td><code>REVIEW__AUTO_APPROVE</code></td>
+                  <td>Approves clean, complete reviews against the exact reviewed commit SHA.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>review.max_concurrent_reviews</code></th>
+                  <td><code>10</code> (1–16)</td>
+                  <td><code>REVIEW__MAX_CONCURRENT_REVIEWS</code></td>
+                  <td>Global worker pool concurrency across all GitLab projects.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>review.max_concurrent_reviews_per_project</code></th>
+                  <td><code>5</code> (1–16)</td>
+                  <td><code>REVIEW__MAX_CONCURRENT_REVIEWS_PER_PROJECT</code></td>
+                  <td>Maximum simultaneous MR reviews within any single project.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>review.max_files</code></th>
+                  <td><code>60</code> (1–200)</td>
+                  <td><code>REVIEW__MAX_FILES</code></td>
+                  <td>Maximum changed files inspected in a merge request.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>review.max_patch_bytes</code></th>
+                  <td><code>120000</code> (2,000–500,000)</td>
+                  <td><code>REVIEW__MAX_PATCH_BYTES</code></td>
+                  <td>Maximum patch size per bounded review chunk (up to 10 parts per MR).</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>review.max_tool_calls</code></th>
+                  <td><code>24</code> (1–60)</td>
+                  <td><code>REVIEW__MAX_TOOL_CALLS</code></td>
+                  <td>Shared budget for repository tools and MCP server calls per review.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>review.repository_retention_days</code></th>
+                  <td><code>30</code> (&gt; 0)</td>
+                  <td><code>REVIEW__REPOSITORY_RETENTION_DAYS</code></td>
+                  <td>Days before APScheduler (03:00 UTC daily) prunes idle project clones.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 8. Architecture & Verification -->
+        <section id="architecture" class="doc-section">
+          <h2>8. Architecture &amp; Formal Verification</h2>
+          <p>
+            ReviewBuddy follows a clean onion architecture under <code>src/reviewbuddy/</code> so core
+            review rules remain testable without live GitLab or LLM credentials:
+          </p>
+
+          <div class="grid-2">
+            <div class="card">
+              <h3>Layered structure</h3>
+              <ul class="bento-list">
+                <li><strong>domain/</strong> — Projects, MR revisions, findings, validation &amp; completion rules</li>
+                <li><strong>application/</strong> — Review &amp; publication workflows over clean ports</li>
+                <li><strong>infrastructure/</strong> — SQLite queue &amp; memory, Git worktrees, GitLab &amp; Agno adapters</li>
+                <li><strong>interfaces/ &amp; bootstrap.py</strong> — Health checks, webhook endpoint, poller &amp; coordinator wiring</li>
+              </ul>
+            </div>
+
+            <div class="card">
+              <h3>Lean 4, TLA+ &amp; pytest</h3>
+              <p>
+                <code>verification/lean/ReviewPolicy.lean</code> proves approval gating, changed-line
+                positions, unique finding keys, and cross-project compatibility boundaries. TLA+ models
+                verify atomic SQLite job claims, retries, and crash recovery.
+              </p>
+            </div>
+          </div>
+
+          <div class="code-window">
+            <div class="code-bar">
+              <div class="code-bar-left">
+                <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                <span class="code-filename">Run the verification suite locally</span>
+              </div>
+              <button class="copy-btn" type="button" data-copy><span class="copy-label">Copy</span></button>
+            </div>
+            <pre><code>uv run --locked pytest
+uv tool run ruff@0.17.6 format --check src tests
+(cd verification/lean &amp;&amp; lean -DwarningAsError=true ReviewPolicy.lean)
+sh verification/tla/check.sh /path/to/tla2tools.jar</code></pre>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <a class="site-brand" href="index.html">
+            <img src="assets/reviewbuddy-logo.png" alt="" width="26" height="26">
+            <span>ReviewBuddy</span>
+          </a>
+          <p class="footer-brand-note">
+            Self-hosted GitLab merge request reviewer powered by Agno, built for precision,
+            safety, and developer trust.
+          </p>
+        </div>
+
+        <div class="footer-col">
+          <h2>Documentation</h2>
+          <ul>
+            <li><a href="index.html">Overview</a></li>
+            <li><a href="guide.html">User Guide</a></li>
+            <li><a href="guide.html#modes">Polling &amp; Webhooks</a></li>
+            <li><a href="guide.html#configuration">Configuration Reference</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h2>Extensibility</h2>
+          <ul>
+            <li><a href="providers.html">Model Providers</a></li>
+            <li><a href="guide.html#skills">Custom Review Skills</a></li>
+            <li><a href="guide.html#mcp">MCP Servers</a></li>
+            <li><a href="guide.html#compatibility">Cross-MR Compatibility</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h2>Project</h2>
+          <ul>
+            <li><a href="https://github.com/dnutiu/ReviewBuddy" rel="noopener">GitHub Repository</a></li>
+            <li><a href="guide.html#kubernetes">Kubernetes Deployment</a></li>
+            <li><a href="guide.html#architecture">Architecture &amp; Verification</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <span>ReviewBuddy · Python 3.15 · Agno · GitLab</span>
+        <span>Built for self-hosted engineering teams.</span>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>
