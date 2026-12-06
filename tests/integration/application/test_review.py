@@ -752,3 +752,97 @@ def test_distinct_lines_with_same_path_and_title_are_both_published(
     assert "app.py · new line 1" in bodies[1]
     assert "app.py · new line 2" in bodies[2]
     assert "2 actionable findings" in bodies[3]
+
+
+def test_resuming_saved_multipart_findings_plan_still_resolves_fixed_threads(
+    reviewer, gateway, source, job
+):
+    reviewer.part_bytes = 2_000
+    file_a = FileDiff("a.py", "a.py", "@@ -1 +1 @@\n+" + "a" * 1600, {1}, set())
+    file_b = FileDiff("b.py", "b.py", "@@ -1 +1 @@\n+" + "b" * 1600, {1}, set())
+    source.patch.return_value = Patch([file_a, file_b])
+
+    fixed_note = OpenReviewNote(
+        "**🔴 [HIGH]** Fixed earlier bug\n\n**Location** a.py · new line 1\n\n**Impact** Old.",
+        discussion_id="disc-fixed",
+        resolvable=True,
+    )
+    gateway.open_review_notes.return_value = [fixed_note]
+
+    finding_a = Finding("high", "a.py", "new", 1, "Bug A", "Impact A.", "Fix A.")
+    finding_b = Finding("low", "b.py", "new", 1, "Bug B", "Impact B.", "Fix B.")
+
+    def review_side_effect(project, mr, src, part_patch, history, *, part_context=None):
+        if part_context.index == 1:
+            return ReviewResult("findings", "Found A.", [finding_a])
+        return ReviewResult("findings", "Found B.", [finding_b])
+
+    reviewer.engine.review.side_effect = review_side_effect
+
+    attempts = 0
+
+    def resolve(_project_id, _iid, discussion_id):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise TimeoutError("Transient resolve timeout")
+        if discussion_id == "disc-fixed" and fixed_note in gateway.open_review_notes.return_value:
+            gateway.open_review_notes.return_value.remove(fixed_note)
+        return True
+
+    gateway.resolve_discussion.side_effect = resolve
+
+    with pytest.raises(TimeoutError, match="Transient resolve timeout"):
+        reviewer.run(job)
+
+    # Retry loads the saved multi-part PublicationPlan and must still resolve fixed_note.
+    reviewer.run(replace(job, attempts=2))
+
+    assert gateway.resolve_discussion.call_args_list == [
+        call(job.project_id, job.iid, "disc-fixed"),
+        call(job.project_id, job.iid, "disc-fixed"),
+    ]
+    summary = gateway.publish.call_args.args[2].body
+    assert "Fixed earlier bug" not in summary
+    assert "2 actionable findings" in summary
+    memory = reviewer.memory.recall("gitlab_test_namespace_7", job.project_id)
+    assert memory and "findings, 2 published findings." in memory[-1]
+
+
+def test_multipart_review_enforces_global_twenty_finding_cap(
+    reviewer, gateway, source, job
+):
+    reviewer.part_bytes = 2_000
+    file_a = FileDiff("a.py", "a.py", "@@ -1 +1 @@\n+" + "a" * 1600, {1}, set())
+    file_b = FileDiff("b.py", "b.py", "@@ -1 +1 @@\n+" + "b" * 1600, {1}, set())
+    source.patch.return_value = Patch([file_a, file_b])
+
+    part1_findings = [
+        Finding("low", "a.py", "new", 1, f"Issue A{i}", "Impact.", "Fix.")
+        for i in range(15)
+    ]
+    part2_findings = [
+        Finding("low", "b.py", "new", 1, f"Issue B{i}", "Impact.", "Fix.")
+        for i in range(10)
+    ]
+
+    def review_side_effect(project, mr, src, part_patch, history, *, part_context=None):
+        return ReviewResult(
+            "findings",
+            "Found issues.",
+            part1_findings if part_context.index == 1 else part2_findings,
+        )
+
+    reviewer.engine.review.side_effect = review_side_effect
+
+    reviewer.run(job)
+
+    finding_posts = [
+        call.args[2].body
+        for call in gateway.publish.call_args_list
+        if finding_fingerprint(call.args[2].body) is not None
+    ]
+    assert len(finding_posts) == 20
+    summary = gateway.publish.call_args.args[2].body
+    assert "Review incomplete" in summary
+    assert "Publication is limited to 20 findings." in summary

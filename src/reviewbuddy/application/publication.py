@@ -98,6 +98,8 @@ class PublicationPlan:
     summary: str
     verdict: Verdict
     approve: bool
+    finding_count: int | None = None
+    fingerprints: tuple[tuple[str, str], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -341,11 +343,23 @@ def combine_chunk_publications(
         duration_seconds=duration_seconds,
         summary_limit=1400,
     )
+    fingerprints = tuple(
+        sorted(
+            {
+                fp
+                for chunk in chunks
+                for note in chunk.findings
+                if (fp := finding_fingerprint(note.body)) is not None
+            }
+        )
+    )
     return PublicationPlan(
         findings=[],
         summary=summary,
         verdict=verdict,
         approve=auto_approve and verdict == "clean",
+        finding_count=total_findings,
+        fingerprints=fingerprints,
     )
 
 

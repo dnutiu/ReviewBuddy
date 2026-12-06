@@ -385,7 +385,7 @@ def evaluate_review(
     changed_paths = {
         path for file in patch.files for path in (file.old_path, file.new_path)
     }
-    for finding in result.findings[:20]:
+    for finding in result.findings[:MAX_PUBLISHED_FINDINGS]:
         verified = _inline_finding(finding, patch, refs)
         if verified is None:
             if not (
@@ -408,8 +408,10 @@ def evaluate_review(
             continue
         seen.add(key)
         findings.append(verified)
-    if len(result.findings) > 20:
-        limitations.append("Publication is limited to 20 findings.")
+    if len(result.findings) > MAX_PUBLISHED_FINDINGS:
+        limitations.append(
+            f"Publication is limited to {MAX_PUBLISHED_FINDINGS} findings."
+        )
     if result.verdict == "incomplete":
         limitations.append(
             "The reviewer reported insufficient context for a complete review."

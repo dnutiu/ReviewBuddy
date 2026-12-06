@@ -32,7 +32,7 @@ from agno.skills import LocalSkills, Skills
 from agno.tools.function import Function
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from ..application.compatibility import MemberSource
 from ..application.ports import ReviewFailure, SourceRevision
@@ -58,7 +58,7 @@ class FindingResponse(BaseModel):
     path: str
     side: Literal["old", "new", "file"]
     line: int
-    title: str
+    title: str = Field(min_length=1)
     explanation: str
     remediation: str
     suggestion: CodeSuggestion | None = None

@@ -361,12 +361,25 @@ class SqliteReviewRepository(
             )
             for item in data["findings"]
         ]
-        plan = PublicationPlan(notes, data["summary"], data["verdict"], data["approve"])
+        raw_fingerprints = data.get("fingerprints")
+        fingerprints = (
+            tuple((pair[0], pair[1]) for pair in raw_fingerprints)
+            if raw_fingerprints is not None
+            else None
+        )
+        plan = PublicationPlan(
+            notes,
+            data["summary"],
+            data["verdict"],
+            data["approve"],
+            finding_count=data.get("finding_count"),
+            fingerprints=fingerprints,
+        )
         return StoredReview(plan, bool(row[1]))
 
     def save_review(self, key: str, plan: PublicationPlan) -> None:
         """Save the notes and approval decision before publishing them."""
-        data = {
+        data: dict[str, object] = {
             "findings": [
                 {
                     "body": note.body,
@@ -381,6 +394,10 @@ class SqliteReviewRepository(
             "verdict": plan.verdict,
             "approve": plan.approve,
         }
+        if plan.finding_count is not None:
+            data["finding_count"] = plan.finding_count
+        if plan.fingerprints is not None:
+            data["fingerprints"] = [list(fp) for fp in plan.fingerprints]
         with self._connect() as db:
             db.execute(
                 "INSERT INTO reviews (key, plan) VALUES (?, ?)", (key, json.dumps(data))

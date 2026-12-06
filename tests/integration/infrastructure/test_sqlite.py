@@ -270,3 +270,20 @@ def test_review_chunks_persist_positions_digests_and_completion_across_reopen(
     assert SqliteReviewRepository(path).review_chunk("review-key", 1) == StoredChunk(
         chunk, True
     )
+
+
+def test_saved_review_persists_finding_count_and_fingerprints(tmp_path):
+    path = tmp_path / "plans.sqlite3"
+    repo = SqliteReviewRepository(path)
+    plan = PublicationPlan(
+        findings=[],
+        summary="Summary",
+        verdict="findings",
+        approve=False,
+        finding_count=2,
+        fingerprints=(("a.py · new line 1", "bug a"), ("b.py · new line 2", "bug b")),
+    )
+
+    repo.save_review("multi-key", plan)
+
+    assert SqliteReviewRepository(path).review("multi-key") == StoredReview(plan, False)
