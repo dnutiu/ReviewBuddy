@@ -13,10 +13,12 @@ Severity = Literal["critical", "high", "medium", "low"]
 # A line can belong to the version before or after a change.
 DiffSide = Literal["old", "new"]
 
-# Cap each individual file patch at 2 MiB and a whole MR at 10 review parts.
+# Cap each individual file patch at 2 MiB, a whole MR at 10 parts, and 20 published findings.
 MAX_FILE_PATCH_BYTES = 2 * 1024 * 1024
 MAX_REVIEW_PARTS = 10
+MAX_PUBLISHED_FINDINGS = 20
 _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_SYNTHETIC_HUNK_OVERHEAD = 48
 
 
 @dataclass
@@ -140,18 +142,82 @@ def part_patch_bytes(context_tokens: int | None, max_patch_bytes: int) -> int:
     return max(2_000, min(context_budget, max_patch_bytes))
 
 
+def _split_oversized_hunk(
+    header_bytes: int, hunk: str, max_part_bytes: int
+) -> list[str]:
+    """Split one oversized unified diff hunk on line boundaries with valid headers."""
+    hunk_lines = hunk.split("\n")
+    match = _HUNK_HEADER.match(hunk_lines[0])
+    if not match or len(hunk_lines) <= 2:
+        return [hunk]
+
+    body_lines = hunk_lines[1:]
+    trailing_newline = bool(body_lines) and body_lines[-1] == ""
+    if trailing_newline:
+        body_lines = body_lines[:-1]
+    if not body_lines:
+        return [hunk]
+
+    old_line, new_line = map(int, match.groups())
+    sub_old_start, sub_new_start = old_line, new_line
+    sub_old_count = sub_new_count = 0
+    sub_lines: list[str] = []
+    sub_bytes = header_bytes + _SYNTHETIC_HUNK_OVERHEAD
+    pieces: list[str] = []
+
+    def flush(*, final: bool = False) -> None:
+        nonlocal sub_old_start, sub_new_start, sub_old_count, sub_new_count, sub_bytes
+        if not sub_lines:
+            return
+        sub_header = f"@@ -{sub_old_start},{sub_old_count} +{sub_new_start},{sub_new_count} @@"
+        body = "\n".join(sub_lines)
+        if final and trailing_newline:
+            body += "\n"
+        pieces.append(f"{sub_header}\n{body}")
+        sub_lines.clear()
+        sub_old_start, sub_new_start = old_line, new_line
+        sub_old_count = sub_new_count = 0
+        sub_bytes = header_bytes + _SYNTHETIC_HUNK_OVERHEAD
+
+    for line in body_lines:
+        line_bytes = len(line.encode("utf-8")) + 1
+        if (
+            sub_lines
+            and not line.startswith("\\")
+            and sub_bytes + line_bytes > max_part_bytes
+        ):
+            flush()
+        sub_lines.append(line)
+        sub_bytes += line_bytes
+        if line.startswith("+"):
+            new_line += 1
+            sub_new_count += 1
+        elif line.startswith("-"):
+            old_line += 1
+            sub_old_count += 1
+        elif line.startswith(" "):
+            old_line += 1
+            new_line += 1
+            sub_old_count += 1
+            sub_new_count += 1
+
+    flush(final=True)
+    return pieces or [hunk]
+
+
 def _split_file_diff(file: FileDiff, max_part_bytes: int) -> list[FileDiff]:
-    """Split an oversized file diff along hunk boundaries, keeping the diff header."""
+    """Split an oversized file diff along hunk or line boundaries, keeping the diff header."""
     lines = file.patch.split("\n")
     hunk_starts = [
         index for index, line in enumerate(lines) if _HUNK_HEADER.match(line)
     ]
-    if len(hunk_starts) <= 1:
+    if not hunk_starts:
         return [file]
 
     header = "\n".join(lines[: hunk_starts[0]])
-    header_bytes = len(header.encode("utf-8")) + 1
-    hunks = [
+    prefix = f"{header}\n" if header else ""
+    header_bytes = len(prefix.encode("utf-8"))
+    raw_hunks = [
         "\n".join(
             lines[
                 start : (
@@ -163,24 +229,30 @@ def _split_file_diff(file: FileDiff, max_part_bytes: int) -> list[FileDiff]:
         )
         for position, start in enumerate(hunk_starts)
     ]
+    hunks: list[str] = []
+    for hunk in raw_hunks:
+        if header_bytes + len(hunk.encode("utf-8")) > max_part_bytes:
+            hunks.extend(_split_oversized_hunk(header_bytes, hunk, max_part_bytes))
+        else:
+            hunks.append(hunk)
 
     pieces: list[FileDiff] = []
     current_hunks: list[str] = []
     current_bytes = header_bytes
     for hunk in hunks:
-        hunk_bytes = len(hunk.encode("utf-8")) + 1
+        hunk_bytes = len(hunk.encode("utf-8")) + (1 if current_hunks else 0)
         if current_hunks and current_bytes + hunk_bytes > max_part_bytes:
             pieces.append(
                 FileDiff(
                     file.old_path,
                     file.new_path,
-                    header + "\n" + "\n".join(current_hunks),
+                    prefix + "\n".join(current_hunks),
                     file.additions,
                     file.removals,
                 )
             )
             current_hunks = [hunk]
-            current_bytes = header_bytes + hunk_bytes
+            current_bytes = header_bytes + len(hunk.encode("utf-8"))
         else:
             current_hunks.append(hunk)
             current_bytes += hunk_bytes
@@ -189,7 +261,7 @@ def _split_file_diff(file: FileDiff, max_part_bytes: int) -> list[FileDiff]:
             FileDiff(
                 file.old_path,
                 file.new_path,
-                header + "\n" + "\n".join(current_hunks),
+                prefix + "\n".join(current_hunks),
                 file.additions,
                 file.removals,
             )
@@ -203,7 +275,7 @@ def split_patch(
     *,
     max_parts: int = MAX_REVIEW_PARTS,
 ) -> list[ReviewPart] | None:
-    """Pack file diffs into bounded parts, returning None if the MR exceeds max_parts."""
+    """Pack file diffs into bounded parts, returning None if the MR exceeds limits."""
     budget = max(2_000, max_part_bytes)
     units: list[FileDiff] = []
     for file in patch.files:
@@ -217,19 +289,25 @@ def split_patch(
         return []
 
     grouped: list[list[FileDiff]] = []
-    current: list[FileDiff] = []
-    current_bytes = 0
+    group_bytes: list[int] = []
     for unit in units:
         size = len(unit.patch.encode("utf-8"))
-        if current and current_bytes + size > budget:
-            grouped.append(current)
-            current = [unit]
-            current_bytes = size
-        else:
-            current.append(unit)
-            current_bytes += size
-    if current:
-        grouped.append(current)
+        if size > budget:
+            return None
+        if grouped and group_bytes[-1] + size <= budget:
+            grouped[-1].append(unit)
+            group_bytes[-1] += size
+            continue
+        placed = False
+        for index in range(len(grouped) - 1):
+            if group_bytes[index] + size <= budget:
+                grouped[index].append(unit)
+                group_bytes[index] += size
+                placed = True
+                break
+        if not placed:
+            grouped.append([unit])
+            group_bytes.append(size)
 
     if len(grouped) > max_parts:
         return None

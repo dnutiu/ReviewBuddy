@@ -226,3 +226,57 @@ def test_split_patch_returns_none_when_diff_exceeds_max_parts():
 
     assert split_patch(Patch(files), max_part_bytes=2000, max_parts=3) is None
     assert split_patch(Patch([FileDiff("bin.png", "bin.png", "")]), 2000) == []
+
+
+def test_split_patch_subsplits_single_oversized_hunk_preserving_line_numbers():
+    lines = [f"+line_{i:03d}_" + "x" * 90 for i in range(1, 41)]
+    patch_text = (
+        "diff --git a/big.py b/big.py\n"
+        "new file mode 100644\n"
+        "@@ -0,0 +1,40 @@\n"
+        + "\n".join(lines)
+        + "\n"
+    )
+    big_file = FileDiff("big.py", "big.py", patch_text, set(range(1, 41)), set())
+
+    parts = split_patch(Patch([big_file]), max_part_bytes=2000)
+
+    assert parts is not None
+    assert len(parts) >= 2
+    for part in parts:
+        total = sum(len(file.patch.encode("utf-8")) for file in part.files)
+        assert total <= 2000
+    assert "@@ -0,0 +1," in parts[0].files[0].patch
+    assert "+line_001_" in parts[0].files[0].patch
+    assert "+line_040_" in parts[-1].files[0].patch
+    # Subsequent sub-hunk headers must advance the new-side line number accurately.
+    second_patch = parts[1].files[0].patch
+    assert "@@ -0,0 +1," not in second_patch
+    assert "diff --git a/big.py b/big.py" in second_patch
+
+
+def test_split_patch_returns_none_when_single_line_exceeds_budget():
+    minified = FileDiff(
+        "bundle.js",
+        "bundle.js",
+        "diff --git a/bundle.js b/bundle.js\n@@ -0,0 +1,1 @@\n+" + "x" * 2500 + "\n",
+        {1},
+        set(),
+    )
+
+    assert split_patch(Patch([minified]), max_part_bytes=2000) is None
+
+
+def test_split_patch_packs_smaller_files_into_earlier_part_with_slack():
+    files = [
+        FileDiff("a.py", "a.py", "@@ -1 +1 @@\n+" + "a" * 1200, {1}, set()),
+        FileDiff("b.py", "b.py", "@@ -1 +1 @@\n+" + "b" * 1400, {1}, set()),
+        FileDiff("c.py", "c.py", "@@ -1 +1 @@\n+" + "c" * 700, {1}, set()),
+    ]
+
+    parts = split_patch(Patch(files), max_part_bytes=2000)
+
+    assert parts is not None
+    assert len(parts) == 2
+    assert [file.new_path for file in parts[0].files] == ["a.py", "c.py"]
+    assert [file.new_path for file in parts[1].files] == ["b.py"]
