@@ -433,10 +433,15 @@ It also recognizes merge request URLs from the configured GitLab instance,
 including Markdown links. You can link up to eight companions. All participating
 MRs should be open and ready for review.
 
-ReviewBuddy checks the pinned diffs and source files together and posts one
-advisory compatibility report on the declaring MR. A finding cites both sides
-of the mismatch. The report identifies missing references and gaps in coverage.
+ReviewBuddy checks the pinned diffs and source files together using a two-stage
+Agno workflow (parallel per-MR contract extraction followed by cross-MR
+synthesis and deterministic citation verification) and posts one advisory
+compatibility report on the declaring MR. A finding cites both sides of the
+mismatch. The report identifies missing references and gaps in coverage.
 Individual merge requests receive their usual reviews and approval decisions.
+Set `review.workflow.compatibility_two_stage: false` (or
+`REVIEW__WORKFLOW__COMPATIBILITY_TWO_STAGE=false`) to fall back to a single
+compatibility call over all diffs.
 
 For cross-project reviews, give the service account access to all participating
 projects and list their GitLab project IDs together in a group:
@@ -489,7 +494,16 @@ Remove the MR references to mark the report inactive.
   structure. ReviewBuddy sends diff
   and relevant source text to the configured model provider. Its code tools read
   tracked Git blobs, paths, and diff hunks (`read_file`, `list_files`, and
-  `read_patch`), and reviewing a change never runs project code. Large diffs
+  `read_patch`), and reviewing a change never runs project code. Inside the
+  Agno adapter, each review runs as an Agno `Workflow`: after the primary
+  reviewer completes, ReviewBuddy deterministically checks finding line anchors
+  and suggestion ranges and, when candidate findings exist and
+  `review.workflow.verify_findings` is `true` (default), runs a conditional
+  verification step (`review.workflow.max_verify_tool_calls`, default `12`) to
+  filter false positives and re-anchor invalid lines or suggestions. Clean
+  reviews with zero findings skip verification and take one model call. Set
+  `REVIEW__WORKFLOW__VERIFY_FINDINGS=false` or `review.workflow.verify_findings: false`
+  to disable the verification pass. Large diffs
   are split into bounded parts sized from `model.context_tokens` (capped by
   `review.max_patch_bytes` per part, 2 MB per file, and 10 parts per MR). Each
   part runs in a fresh agent context, saves and publishes its findings in
@@ -520,7 +534,9 @@ Remove the MR references to mark the report inactive.
   external services.
 - `infrastructure/` implements those interfaces. `SqliteReviewRepository`
   persists jobs and publication plans, `SqliteProjectMemoryRepository`
-  persists project memory, and `GitCheckout` handles source code clones.
+  persists project memory, `GitCheckout` handles source code clones, and
+  `AgnoReviewEngine` orchestrates multi-step Agno workflows (`agno_workflow.py`)
+  for finding verification and two-stage compatibility analysis.
   `ReviewTask` builds the service connections inside each child process.
 - `interfaces/` serves health checks and webhooks. `bootstrap.py` wires the
   concrete adapters to the application, starts the coordinator, and starts the

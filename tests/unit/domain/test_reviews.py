@@ -9,8 +9,10 @@ from reviewbuddy.domain.reviews import (
     DiffPosition,
     FileDiff,
     Finding,
+    FindingAnchorIssue,
     Patch,
     ReviewResult,
+    diagnose_finding_anchors,
     evaluate_review,
     part_patch_bytes,
     split_patch,
@@ -278,3 +280,85 @@ def test_split_patch_packs_smaller_files_into_earlier_part_with_slack():
     assert len(parts) == 2
     assert [file.new_path for file in parts[0].files] == ["a.py", "c.py"]
     assert [file.new_path for file in parts[1].files] == ["b.py"]
+
+
+def test_diagnose_finding_anchors_accepts_valid_lines_files_and_suggestions(
+    diff, finding
+):
+    diff.files[0].additions.update({6, 7, 8})
+    valid_findings = [
+        replace(finding, suggestion=CodeSuggestion(6, 8, "default = 1")),
+        replace(finding, path="old.conf", side="old", line=5),
+        replace(finding, path="new.conf", side="file", line=0),
+    ]
+
+    assert diagnose_finding_anchors(valid_findings, diff) == []
+
+
+def test_diagnose_finding_anchors_reports_nearby_lines_and_rename_mismatches(
+    diff, finding
+):
+    diff.files[0].additions.update({10, 12, 30})
+    diff.files[0].removals.update({2, 5, 9})
+    findings = [
+        replace(finding, path="new.conf", side="new", line=11),
+        replace(finding, path="old.conf", side="new", line=7),
+        replace(finding, path="old.conf", side="old", line=6),
+        replace(finding, path="new.conf", side="old", line=5),
+        replace(finding, path="other_part.py", side="new", line=3),
+        replace(finding, path="unknown.py", side="new", line=1),
+        replace(finding, path="new.conf", side="file", line=7),
+    ]
+
+    issues = diagnose_finding_anchors(
+        findings, diff, other_changed_paths={"other_part.py"}
+    )
+
+    assert len(issues) == 7
+    assert issues[0] == FindingAnchorIssue(
+        0,
+        "new.conf",
+        "new",
+        11,
+        "Line is not an added line in the diff for this file.",
+        nearby_valid_lines=(7, 10, 12, 30),
+    )
+    assert "use new_path 'new.conf'" in issues[1].reason
+    assert issues[2].nearby_valid_lines == (2, 5, 9)
+    assert "use old_path 'old.conf'" in issues[3].reason
+    assert "another review part" in issues[4].reason
+    assert "not a changed file" in issues[5].reason
+    assert "line=0" in issues[6].reason
+
+
+def test_diagnose_finding_anchors_flags_invalid_suggestions(diff, finding):
+    diff.files[0].additions.update(set(range(1, 130)))
+    diff.files[0].additions.discard(9)
+    findings = [
+        replace(finding, line=7, suggestion=CodeSuggestion(7, 10, "fixed")),
+        replace(finding, line=10, suggestion=CodeSuggestion(10, 115, "fixed")),
+        replace(finding, line=7, suggestion=CodeSuggestion(7, 7, "````\ncode")),
+        replace(
+            finding,
+            path="old.conf",
+            side="old",
+            line=5,
+            suggestion=CodeSuggestion(5, 5, "fixed"),
+        ),
+        replace(
+            finding,
+            path="new.conf",
+            side="file",
+            line=0,
+            suggestion=CodeSuggestion(1, 1, "fixed"),
+        ),
+    ]
+
+    issues = diagnose_finding_anchors(findings, diff)
+
+    assert len(issues) == 5
+    assert "non-added lines (9)" in (issues[0].suggestion_issue or "")
+    assert "100-line limit" in (issues[1].suggestion_issue or "")
+    assert "four-backtick" in (issues[2].suggestion_issue or "")
+    assert "side='new'" in (issues[3].suggestion_issue or "")
+    assert "side='new'" in (issues[4].suggestion_issue or "")

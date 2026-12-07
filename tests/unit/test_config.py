@@ -7,7 +7,13 @@ from unittest.mock import patch
 import pytest
 from pydantic import ValidationError
 
-from reviewbuddy.config import CompatibilityConfig, GitLabConfig, Secrets, Settings
+from reviewbuddy.config import (
+    CompatibilityConfig,
+    GitLabConfig,
+    Secrets,
+    Settings,
+    WorkflowConfig,
+)
 
 
 @pytest.fixture
@@ -89,6 +95,42 @@ def test_repository_retention_can_be_overridden(compose_config, monkeypatch):
     monkeypatch.setenv("REVIEW__REPOSITORY_RETENTION_DAYS", "45")
 
     assert Settings().review.repository_retention_days == 45
+
+
+def test_workflow_settings_load_defaults_and_support_env_overrides(
+    compose_config, monkeypatch
+):
+    workflow = compose_config.review.workflow
+    assert workflow.verify_findings is True
+    assert workflow.max_verify_tool_calls == 12
+    assert workflow.compatibility_two_stage is True
+    assert workflow.compatibility_extract_tool_calls == 12
+
+    monkeypatch.setenv("REVIEW__WORKFLOW__VERIFY_FINDINGS", "false")
+    monkeypatch.setenv("REVIEW__WORKFLOW__MAX_VERIFY_TOOL_CALLS", "6")
+    monkeypatch.setenv("REVIEW__WORKFLOW__COMPATIBILITY_TWO_STAGE", "false")
+    monkeypatch.setenv("REVIEW__WORKFLOW__COMPATIBILITY_EXTRACT_TOOL_CALLS", "8")
+
+    overridden = Settings().review.workflow
+    assert overridden.verify_findings is False
+    assert overridden.max_verify_tool_calls == 6
+    assert overridden.compatibility_two_stage is False
+    assert overridden.compatibility_extract_tool_calls == 8
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_verify_tool_calls": 0},
+        {"max_verify_tool_calls": 61},
+        {"compatibility_extract_tool_calls": 0},
+        {"compatibility_extract_tool_calls": 61},
+        {"unknown_option": True},
+    ],
+)
+def test_workflow_settings_reject_invalid_values(kwargs):
+    with pytest.raises(ValidationError):
+        WorkflowConfig(**kwargs)
 
 
 def test_compatibility_groups_are_unordered_and_deduplicated():

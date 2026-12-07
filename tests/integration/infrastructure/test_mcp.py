@@ -13,8 +13,12 @@ from agno.tools.function import FunctionCall
 from mcp.server.mcpserver import MCPServer
 
 from reviewbuddy.application.ports import ReviewFailure, SourceRevision
-from reviewbuddy.domain.reviews import Patch, ReviewResult
-from reviewbuddy.infrastructure.agno import AgnoReviewEngine, ReviewResponse
+from reviewbuddy.domain.reviews import FileDiff, Patch, ReviewResult
+from reviewbuddy.infrastructure.agno import (
+    AgnoReviewEngine,
+    FindingResponse,
+    ReviewResponse,
+)
 
 
 @pytest.mark.parametrize("provider_fails", [False, True])
@@ -154,3 +158,97 @@ def test_review_fails_before_the_model_runs_when_mcp_credentials_are_missing(
         )
 
     agent.assert_not_called()
+
+
+@pytest.mark.parametrize("verifier_fails", [False, True])
+def test_review_keeps_mcp_connections_open_through_verification_step(
+    make_settings, project, merge_request, refs, monkeypatch, verifier_fails
+):
+    server = MCPServer("Company data")
+
+    @server.tool()
+    def lookup(key: str) -> str:
+        return f"company:{key}"
+
+    app = server.streamable_http_app(json_response=True, stateless_http=True)
+    client_class = httpx2.AsyncClient
+    connections = []
+
+    @asynccontextmanager
+    async def company_client(**kwargs):
+        async with (
+            app.router.lifespan_context(app),
+            client_class(**kwargs, transport=httpx2.ASGITransport(app=app)) as client,
+        ):
+            connections.append(client)
+            yield client
+
+    monkeypatch.setattr(
+        "reviewbuddy.infrastructure.mcp.httpx2.AsyncClient", company_client
+    )
+    settings = make_settings(
+        mcp_servers={
+            "company": {
+                "transport": "streamable-http",
+                "url": "https://localhost:7443/mcp",
+                "include_tools": ["lookup"],
+            }
+        }
+    )
+    source = Mock(spec=SourceRevision, refs=refs)
+    finding = FindingResponse(
+        severity="high",
+        path="rules.py",
+        side="new",
+        line=1,
+        title="Rule mismatch",
+        explanation="Violates REQ-42.",
+        remediation="Match REQ-42.",
+    )
+    stages = []
+
+    def create_agent(**options):
+        tool = options["tools"][-1]
+        assert tool.name == "mcp_company_lookup"
+        stages.append(options["name"])
+
+        def run(request):
+            call = FunctionCall(function=tool, arguments={"key": "REQ-42"})
+            assert call.execute().status == "success"
+            assert call.result == "company:REQ-42"
+            if options["name"] == "ReviewBuddy":
+                return SimpleNamespace(
+                    status=RunStatus.completed,
+                    content=ReviewResponse(
+                        verdict="findings", summary="Draft", findings=[finding]
+                    ),
+                )
+            if verifier_fails:
+                raise ModelAuthenticationError("expired key")
+            return SimpleNamespace(
+                status=RunStatus.completed,
+                content=ReviewResponse(
+                    verdict="findings", summary="Verified", findings=[finding]
+                ),
+            )
+
+        return SimpleNamespace(run=run)
+
+    monkeypatch.setattr("reviewbuddy.infrastructure.agno.Agent", create_agent)
+    patch = Patch([FileDiff("rules.py", "rules.py", "@@ -1 +1 @@\n+x = 1", {1}, set())])
+
+    if verifier_fails:
+        with pytest.raises(ReviewFailure, match="model provider rejected"):
+            AgnoReviewEngine(settings, "fake-key").review(
+                project, merge_request, source, patch, []
+            )
+    else:
+        result = AgnoReviewEngine(settings, "fake-key").review(
+            project, merge_request, source, patch, []
+        )
+        assert result.verdict == "findings"
+        assert len(result.findings) == 1
+
+    assert stages == ["ReviewBuddy", "ReviewBuddy verifier"]
+    assert len(connections) == 1
+    assert connections[0].is_closed

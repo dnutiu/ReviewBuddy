@@ -20,6 +20,11 @@ review:
   max_patch_bytes: 500000
   max_tool_calls: 24
   repository_retention_days: 30
+  workflow:
+    verify_findings: true
+    max_verify_tool_calls: 12
+    compatibility_two_stage: true
+    compatibility_extract_tool_calls: 12
 
 # Add named Model Context Protocol servers here. See the README for examples.
 mcp_servers: {}

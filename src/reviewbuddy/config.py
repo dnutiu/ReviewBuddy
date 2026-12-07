@@ -95,6 +95,15 @@ class CompatibilityConfig(Options):
     allowed_project_groups: frozenset[ProjectGroup] = frozenset()
 
 
+class WorkflowConfig(Options):
+    """Configure Agno workflow stages for MR and compatibility reviews."""
+
+    verify_findings: bool = True
+    max_verify_tool_calls: int = Field(default=12, ge=1, le=60)
+    compatibility_two_stage: bool = True
+    compatibility_extract_tool_calls: int = Field(default=12, ge=1, le=60)
+
+
 class ReviewConfig(Options):
     """Set review limits, concurrency, approval behavior, and cache retention."""
 
@@ -106,6 +115,7 @@ class ReviewConfig(Options):
     max_tool_calls: int = Field(default=24, ge=1, le=60)
     repository_retention_days: PositiveInt = 30
     compatibility: CompatibilityConfig = Field(default_factory=CompatibilityConfig)
+    workflow: WorkflowConfig = Field(default_factory=WorkflowConfig)
 
 
 McpServerName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]*$")]

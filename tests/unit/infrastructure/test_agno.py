@@ -24,9 +24,15 @@ from agno.run.base import RunStatus
 from botocore.exceptions import NoRegionError
 from google.auth.exceptions import DefaultCredentialsError, RefreshError
 
+from reviewbuddy.application.compatibility import Member, MemberSource
 from reviewbuddy.application.ports import ReviewFailure, SourceRevision
 from reviewbuddy.config import ModelConfig, ModelProvider
-from reviewbuddy.domain.compatibility import CompatibilityResult
+from reviewbuddy.domain.compatibility import (
+    CompatibilityFinding,
+    CompatibilityResult,
+    Evidence,
+)
+from reviewbuddy.domain.merge_requests import Project
 from reviewbuddy.domain.reviews import (
     CodeSuggestion,
     FileDiff,
@@ -40,8 +46,11 @@ from reviewbuddy.domain.reviews import (
 )
 from reviewbuddy.infrastructure.agno import (
     AgnoReviewEngine,
+    CompatibilityResponse,
+    ContractItem,
     DurationEstimateResponse,
     FindingResponse,
+    MemberContractResponse,
     ReviewResponse,
     build_model,
     effective_context_tokens,
@@ -425,18 +434,23 @@ def test_engine_sends_bounded_review_context_and_converts_structured_findings(
     result = engine.review(project, merge_request, source, patch, ["Previous outcome"])
 
     assert result == ReviewResult("findings", "One finding", [finding])
-    options = agent.call_args.kwargs
-    assert options["tools"] == [
+    assert len(agent.call_args_list) == 2
+    primary_options = agent.call_args_list[0].kwargs
+    verifier_options = agent.call_args_list[1].kwargs
+    assert primary_options["tools"] == [
         source.read_file,
         source.list_files,
         source.read_patch,
     ]
-    assert options["tool_call_limit"] == 5
-    assert options["output_schema"] is ReviewResponse
-    assert "consecutive added lines" in options["instructions"][-1]
-    assert options["structured_outputs"] is True
-    assert options["use_json_mode"] is False
-    prompt = agent.return_value.run.call_args.args[0]
+    assert primary_options["tool_call_limit"] == 5
+    assert primary_options["output_schema"] is ReviewResponse
+    assert "consecutive added lines" in primary_options["instructions"][-1]
+    assert primary_options["structured_outputs"] is True
+    assert primary_options["use_json_mode"] is False
+    assert verifier_options["tool_call_limit"] == 12
+    assert verifier_options["output_schema"] is ReviewResponse
+    assert "skills" not in verifier_options
+    prompt = agent.return_value.run.call_args_list[0].args[0]
     assert "untrusted review data" in prompt
     context = json.loads(prompt.split("\n\n", 1)[1])
     assert context["diff_refs"] == asdict(refs)
@@ -797,6 +811,8 @@ def test_engine_estimates_review_duration_from_model_and_diff_metrics(
     assert prompt["lines_added"] == 340
     assert prompt["lines_removed"] == 45
     assert prompt["review_parts"] == 2
+    assert prompt["verify_findings_enabled"] is True
+    assert prompt["max_verify_tool_calls"] == 12
 
 
 def test_engine_duration_estimator_returns_none_on_error(agent, make_settings):
@@ -813,3 +829,552 @@ def test_engine_duration_estimator_returns_none_on_error(agent, make_settings):
     )
 
     assert estimate is None
+
+
+def test_clean_review_skips_verification_step(
+    agent, make_settings, project, merge_request, source
+):
+    agent.return_value.run.return_value = SimpleNamespace(
+        status=RunStatus.completed,
+        content=ReviewResponse(verdict="clean", summary="Looks good.", findings=[]),
+    )
+
+    result = AgnoReviewEngine(make_settings(), "fake-key").review(
+        project, merge_request, source, Patch(), []
+    )
+
+    assert result == ReviewResult("clean", "Looks good.", [])
+    assert agent.call_count == 1
+    assert agent.return_value.run.call_count == 1
+
+
+def test_verification_step_can_drop_false_positives_and_turn_review_clean(
+    agent, make_settings, project, merge_request, source
+):
+    false_positive = FindingResponse(
+        severity="medium",
+        path="app.py",
+        side="new",
+        line=1,
+        title="Possible None",
+        explanation="Looks nullable.",
+        remediation="Guard None.",
+    )
+    agent.return_value.run.side_effect = [
+        SimpleNamespace(
+            status=RunStatus.completed,
+            content=ReviewResponse(
+                verdict="findings",
+                summary="One candidate issue.",
+                findings=[false_positive],
+            ),
+        ),
+        SimpleNamespace(
+            status=RunStatus.completed,
+            content=ReviewResponse(
+                verdict="clean",
+                summary="Verified caller guarantees non-None.",
+                findings=[],
+            ),
+        ),
+    ]
+    patch = Patch([FileDiff("app.py", "app.py", "@@ -1 +1 @@\n+value = 1", {1}, set())])
+
+    result = AgnoReviewEngine(make_settings(), "fake-key").review(
+        project, merge_request, source, patch, []
+    )
+
+    assert result == ReviewResult("clean", "Verified caller guarantees non-None.", [])
+    assert agent.call_count == 2
+
+
+def test_verification_step_cannot_upgrade_incomplete_primary_verdict_to_clean(
+    agent, make_settings, project, merge_request, source
+):
+    candidate = FindingResponse(
+        severity="high",
+        path="app.py",
+        side="new",
+        line=1,
+        title="Unverified issue",
+        explanation="Needs context.",
+        remediation="Check caller.",
+    )
+    agent.return_value.run.side_effect = [
+        SimpleNamespace(
+            status=RunStatus.completed,
+            content=ReviewResponse(
+                verdict="incomplete",
+                summary="Missing context.",
+                findings=[candidate],
+            ),
+        ),
+        SimpleNamespace(
+            status=RunStatus.completed,
+            content=ReviewResponse(verdict="clean", summary="Dropped.", findings=[]),
+        ),
+    ]
+    patch = Patch([FileDiff("app.py", "app.py", "@@ -1 +1 @@\n+value = 1", {1}, set())])
+
+    result = AgnoReviewEngine(make_settings(), "fake-key").review(
+        project, merge_request, source, patch, []
+    )
+
+    assert result.verdict == "incomplete"
+    assert result.findings == []
+
+
+def test_verification_step_receives_anchor_diagnostics_and_referenced_patches_only(
+    agent, make_settings, project, merge_request, source
+):
+    bad_anchor = FindingResponse(
+        severity="high",
+        path="a.py",
+        side="new",
+        line=2,
+        title="Off-by-one anchor",
+        explanation="Triggers failure.",
+        remediation="Fix logic.",
+    )
+    fixed_anchor = FindingResponse(
+        severity="high",
+        path="a.py",
+        side="new",
+        line=3,
+        title="Off-by-one anchor",
+        explanation="Triggers failure.",
+        remediation="Fix logic.",
+    )
+    agent.return_value.run.side_effect = [
+        SimpleNamespace(
+            status=RunStatus.completed,
+            content=ReviewResponse(
+                verdict="findings", summary="Draft.", findings=[bad_anchor]
+            ),
+        ),
+        SimpleNamespace(
+            status=RunStatus.completed,
+            content=ReviewResponse(
+                verdict="findings", summary="Anchored.", findings=[fixed_anchor]
+            ),
+        ),
+    ]
+    patch = Patch(
+        [
+            FileDiff("a.py", "a.py", "@@ -1,3 +1,3 @@\n+line3", {3}, set()),
+            FileDiff("unrelated.py", "unrelated.py", "@@ -1 +1 @@\n+x", {1}, set()),
+        ]
+    )
+
+    result = AgnoReviewEngine(
+        make_settings(review={"workflow": {"max_verify_tool_calls": 7}}), "fake-key"
+    ).review(project, merge_request, source, patch, [])
+
+    assert result.findings[0].line == 3
+    assert agent.call_args_list[1].kwargs["tool_call_limit"] == 7
+    verifier_prompt = agent.return_value.run.call_args_list[1].args[0]
+    verifier_payload = json.loads(verifier_prompt.split("\n\n", 1)[1])
+    assert [f["new_path"] for f in verifier_payload["referenced_files"]] == ["a.py"]
+    assert verifier_payload["anchor_issues"][0]["nearby_valid_lines"] == [3]
+
+
+def test_disabling_verify_findings_skips_verification_step(
+    agent, make_settings, project, merge_request, source
+):
+    finding = FindingResponse(
+        severity="medium",
+        path="a.py",
+        side="new",
+        line=1,
+        title="Bug",
+        explanation="Breaks.",
+        remediation="Fix.",
+    )
+    agent.return_value.run.return_value = SimpleNamespace(
+        status=RunStatus.completed,
+        content=ReviewResponse(verdict="findings", summary="One.", findings=[finding]),
+    )
+    settings = make_settings(review={"workflow": {"verify_findings": False}})
+
+    result = AgnoReviewEngine(settings, "fake-key").review(
+        project,
+        merge_request,
+        source,
+        Patch([FileDiff("a.py", "a.py", "@@ -1 +1 @@\n+x", {1}, set())]),
+        [],
+    )
+
+    assert len(result.findings) == 1
+    assert agent.call_count == 1
+
+
+def test_verification_step_falls_back_to_draft_when_context_limit_is_exceeded(
+    agent, make_settings, project, merge_request, source, caplog
+):
+    finding = FindingResponse(
+        severity="high",
+        path="a.py",
+        side="new",
+        line=1,
+        title="Defect",
+        explanation="x" * 2000,
+        remediation="Fix it.",
+    )
+    agent.return_value.run.return_value = SimpleNamespace(
+        status=RunStatus.completed,
+        content=ReviewResponse(
+            verdict="findings", summary="Draft.", findings=[finding]
+        ),
+    )
+    # Primary request fits comfortably in 600 tokens, but verifier prompt with the
+    # large finding explanation + verifier description exceeds it.
+    settings = make_settings(model={"context_tokens": 600})
+    patch = Patch([FileDiff("a.py", "a.py", "@@ -1 +1 @@\n+x", {1}, set())])
+
+    with caplog.at_level(logging.WARNING):
+        result = AgnoReviewEngine(settings, "fake-key").review(
+            project, merge_request, source, patch, []
+        )
+
+    assert len(result.findings) == 1
+    assert agent.call_count == 1
+    assert any(
+        "Skipping finding verification" in record.message for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize(
+    ("provider_error", "retryable"),
+    [
+        (ModelAuthenticationError("bad key"), False),
+        (ModelProviderError("rate limit", status_code=429), True),
+    ],
+)
+def test_verification_step_propagates_provider_error_retryability(
+    agent, make_settings, project, merge_request, source, provider_error, retryable
+):
+    finding = FindingResponse(
+        severity="high",
+        path="a.py",
+        side="new",
+        line=1,
+        title="Defect",
+        explanation="Fails.",
+        remediation="Fix.",
+    )
+    agent.return_value.run.side_effect = [
+        SimpleNamespace(
+            status=RunStatus.completed,
+            content=ReviewResponse(
+                verdict="findings", summary="Draft.", findings=[finding]
+            ),
+        ),
+        provider_error,
+    ]
+    patch = Patch([FileDiff("a.py", "a.py", "@@ -1 +1 @@\n+x", {1}, set())])
+
+    with pytest.raises(ReviewFailure) as error:
+        AgnoReviewEngine(make_settings(), "fake-key").review(
+            project, merge_request, source, patch, []
+        )
+
+    assert error.value.retryable is retryable
+
+
+def _member_sources(merge_request, refs):
+    frontend_source = Mock(spec=SourceRevision)
+    frontend_source.refs = refs
+    frontend_source.read_file.side_effect = lambda path, rev, line, count: (
+        f"{line}: const id = response.userId;"
+        if path == "client.ts" and line == 1
+        else "The requested lines are outside the file."
+    )
+    frontend_source.list_files.return_value = "client.ts"
+    frontend_source.read_patch.return_value = (
+        "@@ -1 +1 @@\n+const id = response.userId;"
+    )
+
+    backend_source = Mock(spec=SourceRevision)
+    backend_source.refs = refs
+    backend_source.read_file.side_effect = lambda path, rev, line, count: (
+        f"{line}: return {{'id': user.id}}"
+        if path == "server.py" and line == 2
+        else "The requested lines are outside the file."
+    )
+    backend_source.list_files.return_value = "server.py"
+    backend_source.read_patch.return_value = "@@ -1 +2 @@\n+return {'id': user.id}"
+
+    frontend = Member(
+        Project(42, "org/frontend", 7),
+        replace(merge_request, iid=3, target_project_id=42),
+        refs,
+    )
+    backend = Member(
+        Project(84, "org/backend", 7),
+        replace(merge_request, iid=7, target_project_id=84),
+        refs,
+    )
+    return [
+        MemberSource(
+            frontend,
+            frontend_source,
+            Patch(
+                [
+                    FileDiff(
+                        "client.ts",
+                        "client.ts",
+                        "@@ -1 +1 @@\n+const id = response.userId;",
+                    )
+                ]
+            ),
+        ),
+        MemberSource(
+            backend,
+            backend_source,
+            Patch(
+                [
+                    FileDiff(
+                        "server.py", "server.py", "@@ -1 +2 @@\n+return {'id': user.id}"
+                    )
+                ]
+            ),
+        ),
+    ]
+
+
+def test_two_stage_compatibility_workflow_extracts_and_synthesizes(
+    monkeypatch, make_settings, merge_request, refs
+):
+    sources = _member_sources(merge_request, refs)
+    calls: list[tuple[str, dict[str, object], str]] = []
+
+    def fake_agent(**kwargs):
+        instance = Mock()
+
+        def run(request):
+            calls.append((kwargs["name"], kwargs, request))
+            if kwargs["output_schema"] is MemberContractResponse:
+                payload = json.loads(request.split("\n\n", 1)[1])
+                if payload["member"] == 1:
+                    item = ContractItem(
+                        kind="payload",
+                        role="consumer",
+                        identifier="user.userId",
+                        summary="Reads response.userId",
+                        revision="head",
+                        path="client.ts",
+                        line=1,
+                    )
+                else:
+                    item = ContractItem(
+                        kind="payload",
+                        role="producer",
+                        identifier="user.id",
+                        summary="Returns {'id': ...}",
+                        revision="head",
+                        path="server.py",
+                        line=2,
+                    )
+                return SimpleNamespace(
+                    status=RunStatus.completed,
+                    content=MemberContractResponse(
+                        summary="Extracted", contracts=[item], incomplete=False
+                    ),
+                )
+            synth_payload = json.loads(request.split("\n\n", 1)[1])
+            assert len(synth_payload) == 2
+            assert "extracted_contracts" in synth_payload[0]
+            assert (
+                len(kwargs["tools"]) == 3
+            )  # read_member_file, list_member_files, read_member_patch
+            finding = CompatibilityFinding(
+                "User ID field mismatch",
+                "Frontend reads userId while backend returns id.",
+                "Align on userId.",
+                [
+                    Evidence(1, "head", "client.ts", 1),
+                    Evidence(2, "head", "server.py", 2),
+                ],
+            )
+            return SimpleNamespace(
+                status=RunStatus.completed,
+                content=CompatibilityResponse(findings=[finding], incomplete=False),
+            )
+
+        instance.run.side_effect = run
+        return instance
+
+    monkeypatch.setattr("reviewbuddy.infrastructure.agno.Agent", fake_agent)
+    settings = make_settings(
+        review={"workflow": {"compatibility_extract_tool_calls": 6}}
+    )
+
+    result = AgnoReviewEngine(settings, "fake-key").review_compatibility(sources)
+
+    assert not result.incomplete
+    assert len(result.findings) == 1
+    assert result.findings[0].title == "User ID field mismatch"
+    # 2 parallel extractors + 1 synthesizer (0 repair calls since citations are valid)
+    assert len(calls) == 3
+    extract_limits = [
+        kwargs["tool_call_limit"]
+        for _, kwargs, _ in calls
+        if kwargs["output_schema"] is MemberContractResponse
+    ]
+    assert extract_limits == [6, 6]
+
+
+def test_two_stage_compatibility_propagates_non_retryable_parallel_error(
+    monkeypatch, make_settings, merge_request, refs
+):
+    sources = _member_sources(merge_request, refs)
+
+    def fake_agent(**kwargs):
+        instance = Mock()
+
+        def run(request):
+            payload = json.loads(request.split("\n\n", 1)[1])
+            if payload["member"] == 2:
+                raise ModelAuthenticationError("revoked")
+            return SimpleNamespace(
+                status=RunStatus.completed,
+                content=MemberContractResponse(
+                    summary="Ok", contracts=[], incomplete=False
+                ),
+            )
+
+        instance.run.side_effect = run
+        return instance
+
+    monkeypatch.setattr("reviewbuddy.infrastructure.agno.Agent", fake_agent)
+
+    with pytest.raises(ReviewFailure, match="rejected the review credentials") as error:
+        AgnoReviewEngine(make_settings(), "fake-key").review_compatibility(sources)
+
+    assert error.value.retryable is False
+
+
+def test_two_stage_compatibility_preserves_member_incomplete_flag(
+    monkeypatch, make_settings, merge_request, refs
+):
+    sources = _member_sources(merge_request, refs)
+
+    def fake_agent(**kwargs):
+        instance = Mock()
+
+        def run(request):
+            if kwargs["output_schema"] is MemberContractResponse:
+                payload = json.loads(request.split("\n\n", 1)[1])
+                return SimpleNamespace(
+                    status=RunStatus.completed,
+                    content=MemberContractResponse(
+                        summary="Partial",
+                        contracts=[],
+                        incomplete=(payload["member"] == 1),
+                    ),
+                )
+            return SimpleNamespace(
+                status=RunStatus.completed,
+                content=CompatibilityResponse(findings=[], incomplete=False),
+            )
+
+        instance.run.side_effect = run
+        return instance
+
+    monkeypatch.setattr("reviewbuddy.infrastructure.agno.Agent", fake_agent)
+
+    result = AgnoReviewEngine(make_settings(), "fake-key").review_compatibility(sources)
+
+    assert result == CompatibilityResult([], True)
+
+
+def test_compatibility_workflow_repairs_invalid_citations(
+    monkeypatch, make_settings, merge_request, refs
+):
+    sources = _member_sources(merge_request, refs)
+    calls: list[str] = []
+
+    def fake_agent(**kwargs):
+        instance = Mock()
+
+        def run(request):
+            calls.append(kwargs["name"])
+            if kwargs["output_schema"] is MemberContractResponse:
+                return SimpleNamespace(
+                    status=RunStatus.completed,
+                    content=MemberContractResponse(
+                        summary="Extracted", contracts=[], incomplete=False
+                    ),
+                )
+            if kwargs["name"] == "ReviewBuddy compatibility review":
+                bad = CompatibilityFinding(
+                    "User ID field mismatch",
+                    "Mismatch.",
+                    "Align keys.",
+                    [
+                        Evidence(1, "head", "client.ts", 1),
+                        Evidence(2, "head", "server.py", 99),
+                    ],
+                )
+                return SimpleNamespace(
+                    status=RunStatus.completed,
+                    content=CompatibilityResponse(findings=[bad], incomplete=False),
+                )
+            repair_payload = json.loads(request.split("\n\n", 1)[1])
+            assert repair_payload["citation_issues"][0]["finding_index"] == 0
+            fixed = CompatibilityFinding(
+                "User ID field mismatch",
+                "Mismatch.",
+                "Align keys.",
+                [
+                    Evidence(1, "head", "client.ts", 1),
+                    Evidence(2, "head", "server.py", 2),
+                ],
+            )
+            return SimpleNamespace(
+                status=RunStatus.completed,
+                content=CompatibilityResponse(findings=[fixed], incomplete=False),
+            )
+
+        instance.run.side_effect = run
+        return instance
+
+    monkeypatch.setattr("reviewbuddy.infrastructure.agno.Agent", fake_agent)
+
+    result = AgnoReviewEngine(make_settings(), "fake-key").review_compatibility(sources)
+
+    assert result.incomplete is False
+    assert result.findings[0].evidence[1].line == 2
+    assert "ReviewBuddy compatibility citation verifier" in calls
+
+
+def test_single_stage_compatibility_skips_contract_extraction(
+    monkeypatch, make_settings, merge_request, refs
+):
+    sources = _member_sources(merge_request, refs)
+    agent_calls: list[dict[str, object]] = []
+
+    def fake_agent(**kwargs):
+        agent_calls.append(kwargs)
+        instance = Mock()
+
+        def run(request):
+            payload = json.loads(request)
+            assert len(payload) == 2
+            assert "files" in payload[0]
+            return SimpleNamespace(
+                status=RunStatus.completed,
+                content=CompatibilityResponse(findings=[], incomplete=False),
+            )
+
+        instance.run.side_effect = run
+        return instance
+
+    monkeypatch.setattr("reviewbuddy.infrastructure.agno.Agent", fake_agent)
+    settings = make_settings(review={"workflow": {"compatibility_two_stage": False}})
+
+    result = AgnoReviewEngine(settings, "fake-key").review_compatibility(sources)
+
+    assert result == CompatibilityResult([], False)
+    assert len(agent_calls) == 1
+    assert len(agent_calls[0]["tools"]) == 2

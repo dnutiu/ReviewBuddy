@@ -345,6 +345,214 @@ class ReviewDecision:
     limitations: list[str]
 
 
+@dataclass(frozen=True)
+class FindingAnchorIssue:
+    """Describe why a candidate finding or its code suggestion cannot anchor cleanly."""
+
+    finding_index: int
+    path: str
+    side: Literal["old", "new", "file"]
+    line: int
+    reason: str
+    nearby_valid_lines: tuple[int, ...] = ()
+    suggestion_issue: str | None = None
+
+
+def _nearest_lines(valid: set[int], target: int, limit: int = 8) -> tuple[int, ...]:
+    """Return up to limit valid line numbers closest to target, sorted ascending."""
+    if not valid:
+        return ()
+    closest = sorted(valid, key=lambda number: (abs(number - target), number))[:limit]
+    return tuple(sorted(closest))
+
+
+def _diagnose_suggestion(finding: Finding, additions: set[int]) -> str | None:
+    """Explain why a code suggestion would be dropped during publication, if invalid."""
+    suggestion = finding.suggestion
+    if suggestion is None:
+        return None
+    if finding.side != "new":
+        return "Suggestions are only valid on added lines (side='new'); set suggestion to null."
+    if not (1 <= suggestion.start_line <= finding.line <= suggestion.end_line):
+        return "Suggestion start_line..end_line must be positive and include the finding's line."
+    if (
+        max(finding.line - suggestion.start_line, suggestion.end_line - finding.line)
+        > 100
+    ):
+        return (
+            "Suggestion range exceeds GitLab's 100-line limit from the anchored line."
+        )
+    replacement = suggestion.replacement.replace("\r\n", "\n")
+    if not replacement.strip() or any(
+        token in replacement for token in ("````", "\r", "\0")
+    ):
+        return (
+            "Suggestion replacement must be non-empty and cannot contain four-backtick "
+            "fences or control characters."
+        )
+    missing = [
+        number
+        for number in range(suggestion.start_line, suggestion.end_line + 1)
+        if number not in additions
+    ]
+    if missing:
+        sample = ", ".join(map(str, missing[:8]))
+        return (
+            f"Suggestion range includes non-added lines ({sample}); limit it to "
+            "consecutive added lines or set suggestion to null."
+        )
+    return None
+
+
+def diagnose_finding_anchors(
+    findings: list[Finding],
+    patch: Patch,
+    *,
+    other_changed_paths: set[str] | None = None,
+) -> list[FindingAnchorIssue]:
+    """Check candidate findings and suggestions against diff lines for pre-publication repair."""
+    changed_paths = {
+        path for file in patch.files for path in (file.old_path, file.new_path)
+    }
+    extra_paths = (other_changed_paths or set()) - changed_paths
+    issues: list[FindingAnchorIssue] = []
+
+    for index, finding in enumerate(findings):
+        if finding.side == "new":
+            matches = [file for file in patch.files if file.new_path == finding.path]
+            if not matches:
+                if finding.path in extra_paths:
+                    reason = (
+                        "Path is changed in another review part; inspect its diff "
+                        "with read_patch or drop if already covered."
+                    )
+                elif renamed := [
+                    file.new_path
+                    for file in patch.files
+                    if file.old_path == finding.path
+                ]:
+                    reason = (
+                        f"Path matches old_path of a renamed file; use new_path "
+                        f"'{renamed[0]}' for side='new'."
+                    )
+                else:
+                    reason = "Path is not a changed file in this merge request."
+                issues.append(
+                    FindingAnchorIssue(
+                        index, finding.path, finding.side, finding.line, reason
+                    )
+                )
+                continue
+            additions = set().union(*(file.additions for file in matches))
+            if finding.line not in additions:
+                issues.append(
+                    FindingAnchorIssue(
+                        index,
+                        finding.path,
+                        finding.side,
+                        finding.line,
+                        "Line is not an added line in the diff for this file.",
+                        nearby_valid_lines=_nearest_lines(additions, finding.line),
+                    )
+                )
+                continue
+            if suggestion_issue := _diagnose_suggestion(finding, additions):
+                issues.append(
+                    FindingAnchorIssue(
+                        index,
+                        finding.path,
+                        finding.side,
+                        finding.line,
+                        "Finding line is valid, but its code suggestion is invalid.",
+                        suggestion_issue=suggestion_issue,
+                    )
+                )
+        elif finding.side == "old":
+            matches = [file for file in patch.files if file.old_path == finding.path]
+            if not matches:
+                if finding.path in extra_paths:
+                    reason = (
+                        "Path is changed in another review part; inspect its diff "
+                        "with read_patch or drop if already covered."
+                    )
+                elif renamed := [
+                    file.old_path
+                    for file in patch.files
+                    if file.new_path == finding.path
+                ]:
+                    reason = (
+                        f"Path matches new_path of a renamed file; use old_path "
+                        f"'{renamed[0]}' for side='old'."
+                    )
+                else:
+                    reason = "Path is not a changed file in this merge request."
+                issues.append(
+                    FindingAnchorIssue(
+                        index, finding.path, finding.side, finding.line, reason
+                    )
+                )
+                continue
+            removals = set().union(*(file.removals for file in matches))
+            if finding.line not in removals:
+                issues.append(
+                    FindingAnchorIssue(
+                        index,
+                        finding.path,
+                        finding.side,
+                        finding.line,
+                        "Line is not a removed line in the diff for this file.",
+                        nearby_valid_lines=_nearest_lines(removals, finding.line),
+                    )
+                )
+                continue
+            if suggestion_issue := _diagnose_suggestion(finding, set()):
+                issues.append(
+                    FindingAnchorIssue(
+                        index,
+                        finding.path,
+                        finding.side,
+                        finding.line,
+                        "Finding line is valid, but its code suggestion is invalid.",
+                        suggestion_issue=suggestion_issue,
+                    )
+                )
+        else:
+            if finding.path not in changed_paths and finding.path not in extra_paths:
+                issues.append(
+                    FindingAnchorIssue(
+                        index,
+                        finding.path,
+                        finding.side,
+                        finding.line,
+                        "Path is not a changed file in this merge request.",
+                    )
+                )
+                continue
+            if finding.line != 0:
+                issues.append(
+                    FindingAnchorIssue(
+                        index,
+                        finding.path,
+                        finding.side,
+                        finding.line,
+                        "File-level findings must use line=0.",
+                    )
+                )
+                continue
+            if suggestion_issue := _diagnose_suggestion(finding, set()):
+                issues.append(
+                    FindingAnchorIssue(
+                        index,
+                        finding.path,
+                        finding.side,
+                        finding.line,
+                        "Finding location is valid, but its code suggestion is invalid.",
+                        suggestion_issue=suggestion_issue,
+                    )
+                )
+    return issues
+
+
 def _new_line_suggestion(finding: Finding, file: FileDiff) -> CodeSuggestion | None:
     """Check that the suggestion replaces only adjacent added lines."""
     suggestion = finding.suggestion

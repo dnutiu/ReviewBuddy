@@ -454,8 +454,10 @@ endpoints and return cursor tokens consistently across empty pages.</code></pre>
           <p>
             ReviewBuddy recognizes GitLab shorthand (<code>!42</code>, <code>backend!87</code> in the same
             namespace, <code>platform/backend!87</code>) as well as full merge request URLs — up to
-            <strong>eight companions</strong> per report. It inspects all pinned diffs and source files
-            together and posts a single advisory compatibility report citing both sides of any mismatch.
+            <strong>eight companions</strong> per report. By default, it runs a two-stage Agno workflow:
+            Stage 1 extracts externally visible contracts from each pinned MR in parallel, Stage 2 compares
+            those contracts across MRs with cross-repo source tools, and a deterministic citation check
+            verifies (or repairs) both evidence lines before posting a single advisory compatibility report.
           </p>
 
           <div class="code-window">
@@ -715,6 +717,30 @@ REVIEWBUDDY_CONFIG=configuration.yaml uv run --locked reviewbuddy</code></pre>
                   <td><code>REVIEW__REPOSITORY_RETENTION_DAYS</code></td>
                   <td>Days before APScheduler (03:00 UTC daily) prunes idle project clones.</td>
                 </tr>
+                <tr>
+                  <th scope="row"><code>review.workflow.verify_findings</code></th>
+                  <td><code>true</code></td>
+                  <td><code>REVIEW__WORKFLOW__VERIFY_FINDINGS</code></td>
+                  <td>Runs a conditional verification and re-anchoring step when candidate findings exist (skipped on clean reviews).</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>review.workflow.max_verify_tool_calls</code></th>
+                  <td><code>12</code> (1–60)</td>
+                  <td><code>REVIEW__WORKFLOW__MAX_VERIFY_TOOL_CALLS</code></td>
+                  <td>Tool call budget for finding verification and compatibility citation repair steps.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>review.workflow.compatibility_two_stage</code></th>
+                  <td><code>true</code></td>
+                  <td><code>REVIEW__WORKFLOW__COMPATIBILITY_TWO_STAGE</code></td>
+                  <td>Extracts contracts per linked MR in parallel before cross-MR synthesis; set <code>false</code> for single-pass comparison.</td>
+                </tr>
+                <tr>
+                  <th scope="row"><code>review.workflow.compatibility_extract_tool_calls</code></th>
+                  <td><code>12</code> (1–60)</td>
+                  <td><code>REVIEW__WORKFLOW__COMPATIBILITY_EXTRACT_TOOL_CALLS</code></td>
+                  <td>Per-member tool call budget during Stage 1 compatibility contract extraction.</td>
+                </tr>
               </tbody>
             </table>
           </div>
@@ -734,7 +760,7 @@ REVIEWBUDDY_CONFIG=configuration.yaml uv run --locked reviewbuddy</code></pre>
               <ul class="bento-list">
                 <li><strong>domain/</strong> — Projects, MR revisions, findings, validation &amp; completion rules</li>
                 <li><strong>application/</strong> — Review &amp; publication workflows over clean ports</li>
-                <li><strong>infrastructure/</strong> — SQLite queue &amp; memory, Git worktrees, GitLab &amp; Agno adapters</li>
+                <li><strong>infrastructure/</strong> — SQLite queue &amp; memory, Git worktrees, GitLab &amp; Agno workflow adapters</li>
                 <li><strong>interfaces/ &amp; bootstrap.py</strong> — Health checks, webhook endpoint, poller &amp; coordinator wiring</li>
               </ul>
             </div>

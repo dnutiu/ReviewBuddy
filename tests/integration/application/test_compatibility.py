@@ -20,7 +20,11 @@ from reviewbuddy.domain.compatibility import (
 )
 from reviewbuddy.domain.merge_requests import DiffRefs, Project
 from reviewbuddy.infrastructure import agno, git as git_adapter
-from reviewbuddy.infrastructure.agno import CompatibilityResponse
+from reviewbuddy.infrastructure.agno import (
+    CompatibilityResponse,
+    ContractItem,
+    MemberContractResponse,
+)
 from reviewbuddy.infrastructure.git import GitCheckout, git
 from reviewbuddy.infrastructure.review_task import ReviewTask
 from reviewbuddy.infrastructure.sqlite import (
@@ -138,17 +142,65 @@ def test_review_compares_pinned_repositories_and_publishes_verified_evidence(
 
     def make_agent(**kwargs):
         agent = Mock()
-        agents.append(agent)
+        agents.append((kwargs["name"], agent))
 
         def run(payload):
-            frontend, backend = json.loads(payload)
+            if kwargs["output_schema"] is MemberContractResponse:
+                member_data = json.loads(payload.split("\n\n", 1)[1])
+                read_file, list_files, read_patch = kwargs["tools"]
+                assert (
+                    kwargs["tool_call_limit"]
+                    == settings.review.workflow.compatibility_extract_tool_calls
+                )
+                if member_data["member"] == 1:
+                    assert member_data["diff_refs"]["head_sha"] == requests[OWNER].sha
+                    assert "response.userId" in member_data["files"][0]["patch"]
+                    assert "contract.txt" in list_files()
+                    assert "response.userId" in read_file("contract.txt", "head", 1, 1)
+                    assert "response.userId" in read_patch("contract.txt")
+                    item = ContractItem(
+                        kind="payload",
+                        role="consumer",
+                        identifier="response.userId",
+                        summary="Reads userId from response",
+                        revision="head",
+                        path="contract.txt",
+                        line=1,
+                    )
+                else:
+                    assert (
+                        member_data["diff_refs"]["head_sha"] == requests[COMPANION].sha
+                    )
+                    assert "return { id:" in member_data["files"][0]["patch"]
+                    assert "contract.txt" in list_files()
+                    assert "return { id:" in read_file("contract.txt", "head", 1, 1)
+                    item = ContractItem(
+                        kind="payload",
+                        role="producer",
+                        identifier="id",
+                        summary="Returns id field",
+                        revision="head",
+                        path="contract.txt",
+                        line=1,
+                    )
+                return Mock(
+                    status=RunStatus.completed,
+                    content=MemberContractResponse(
+                        summary="Extracted", contracts=[item], incomplete=False
+                    ),
+                )
+
+            frontend, backend = json.loads(payload.split("\n\n", 1)[1])
             assert frontend["diff_refs"]["head_sha"] == requests[OWNER].sha
             assert backend["diff_refs"]["head_sha"] == requests[COMPANION].sha
-            assert "response.userId" in frontend["files"][0]["patch"]
-            assert "return { id:" in backend["files"][0]["patch"]
-            read_file, list_files = kwargs["tools"]
+            assert frontend["extracted_contracts"]["contracts"][0]["identifier"] == (
+                "response.userId"
+            )
+            assert backend["extracted_contracts"]["contracts"][0]["identifier"] == "id"
+            read_file, list_files, read_patch = kwargs["tools"]
             assert "backend!7" in list_files(2)
             assert "return { id:" in read_file(2, "contract.txt", "head", 1, 1)
+            assert "return { id:" in read_patch(2, "contract.txt")
             assert kwargs["tool_call_limit"] == settings.review.max_tool_calls
             finding = {
                 "title": "User ID field mismatch",
@@ -199,7 +251,7 @@ def test_review_compares_pinned_repositories_and_publishes_verified_evidence(
         assert task(job) is None
         assert source.path.is_dir()
         assert task(job) is None
-    assert len(agents) == 1
+    assert len(agents) == 3
     project, iid, body = gateway.upsert_compatibility_note.call_args.args
     assert (project, iid) == OWNER
     assert "User ID field mismatch" in body
@@ -207,6 +259,76 @@ def test_review_compares_pinned_repositories_and_publishes_verified_evidence(
     assert body.count("contract\\.txt line 1") == 2
     assert repository.compatibility_owners(COMPANION) == {OWNER}
     gateway.approve.assert_not_called()
+
+
+def test_single_stage_compatibility_mode_compares_full_diffs_in_one_agent_call(
+    group, monkeypatch, tmp_path, secrets, make_settings
+):
+    gateway, requests, repository, checkout, _ = group
+    settings = make_settings(
+        review={
+            "compatibility": {
+                "allowed_project_groups": [[42, 84, 105, 117, 129], [210, 225]],
+            },
+            "workflow": {"compatibility_two_stage": False},
+        }
+    )
+    agents = []
+
+    def make_agent(**kwargs):
+        agent = Mock()
+        agents.append(agent)
+
+        def run(payload):
+            frontend, backend = json.loads(payload)
+            assert "response.userId" in frontend["files"][0]["patch"]
+            assert "return { id:" in backend["files"][0]["patch"]
+            read_file, list_files = kwargs["tools"]
+            assert "backend!7" in list_files(2)
+            assert "return { id:" in read_file(2, "contract.txt", "head", 1, 1)
+            finding = {
+                "title": "User ID field mismatch",
+                "impact": "The caller reads an undefined user ID.",
+                "remediation": "Use the same payload key.",
+                "evidence": [
+                    {
+                        "member": member,
+                        "revision": "head",
+                        "path": "contract.txt",
+                        "line": 1,
+                    }
+                    for member in (1, 2)
+                ],
+            }
+            response = CompatibilityResponse.model_validate(
+                {"incomplete": False, "findings": [finding]}
+            )
+            return Mock(status=RunStatus.completed, content=response)
+
+        agent.run.side_effect = run
+        return agent
+
+    monkeypatch.setattr(agno, "Agent", make_agent)
+    monkeypatch.setattr(agno, "build_model", Mock())
+    monkeypatch.setattr(
+        "reviewbuddy.infrastructure.review_task.GitLabGateway", lambda *args: gateway
+    )
+    task = ReviewTask(
+        settings=settings,
+        data_dir=tmp_path,
+        origin="test-origin",
+        plans=repository,
+        memory=SqliteProjectMemoryRepository(tmp_path / "memory.sqlite3"),
+        gitlab_token=secrets.gitlab_token,
+        model_api_key=secrets.openai_api_key,
+    )
+    repository.queue_compatibility_scan(OWNER)
+    job = repository.claim(max_per_project=1)
+    assert task(job) is None
+    assert len(agents) == 1
+    assert (
+        "User ID field mismatch" in gateway.upsert_compatibility_note.call_args.args[-1]
+    )
 
 
 @pytest.mark.parametrize(
