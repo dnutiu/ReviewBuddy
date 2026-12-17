@@ -11,8 +11,8 @@ from os import getenv
 from string import Template
 from typing import Any
 
-import httpx2
-from agno.tools.function import Function
+from httpx2 import AsyncClient, Timeout
+from langchain_core.tools import StructuredTool
 from mcp import Client, StdioServerParameters, Tool
 from mcp.client import Transport
 from mcp.client.sse import sse_client
@@ -57,9 +57,7 @@ async def _connect(stack: AsyncExitStack, config: McpServerConfig) -> Client:
             transport = sse_client(config.url, headers=headers, timeout=timeout)
         else:
             http_client = await stack.enter_async_context(
-                httpx2.AsyncClient(
-                    headers=headers, timeout=httpx2.Timeout(timeout, read=300)
-                )
+                AsyncClient(headers=headers, timeout=Timeout(timeout, read=300))
             )
             transport = streamable_http_client(config.url, http_client=http_client)
     return await stack.enter_async_context(
@@ -83,7 +81,9 @@ async def _discover(
     return [tool for tool in tools if tool.name in allowed]
 
 
-def _agent_tool(server: str, client: Client, tool: Tool, timeout: float) -> Function:
+def _agent_tool(
+    server: str, client: Client, tool: Tool, timeout: float
+) -> StructuredTool:
     loop = asyncio.get_running_loop()
     name = f"mcp_{server}_{tool.name}"
     safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", name)
@@ -117,23 +117,26 @@ def _agent_tool(server: str, client: Client, tool: Tool, timeout: float) -> Func
         return content or "The MCP tool returned no text or structured data."
 
     def call(**arguments: Any) -> str:
-        # Agno runs the synchronous model in a worker thread. MCP stays on this loop.
+        # LangGraph runs synchronous models in a worker thread while MCP stays on this loop.
         return asyncio.run_coroutine_threadsafe(invoke(arguments), loop).result()
 
-    return Function(
+    async def acall(**arguments: Any) -> str:
+        return await invoke(arguments)
+
+    return StructuredTool.from_function(
+        func=call,
+        coroutine=acall,
         name=safe_name,
-        description=tool.description,
-        parameters=tool.input_schema,
-        entrypoint=call,
-        skip_entrypoint_processing=True,
-        strict=False,
+        description=tool.description
+        or f"Call MCP tool {tool.name} on server {server}.",
+        args_schema=tool.input_schema,
     )
 
 
 @asynccontextmanager
 async def open_mcp_tools(
     servers: Mapping[str, McpServerConfig],
-) -> AsyncIterator[tuple[Function, ...]]:
+) -> AsyncIterator[tuple[StructuredTool, ...]]:
     """Keep every server connected for one agent run and close them in reverse order."""
     stack = AsyncExitStack()
     tools = {}

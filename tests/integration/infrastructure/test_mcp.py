@@ -5,20 +5,26 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import httpx
 import httpx2
+import openai
 import pytest
-from agno.exceptions import ModelAuthenticationError
-from agno.run.base import RunStatus
-from agno.tools.function import FunctionCall
 from mcp.server.mcpserver import MCPServer
 
 from reviewbuddy.application.ports import ReviewFailure, SourceRevision
 from reviewbuddy.domain.reviews import FileDiff, Patch, ReviewResult
-from reviewbuddy.infrastructure.agno import (
-    AgnoReviewEngine,
-    FindingResponse,
-    ReviewResponse,
-)
+from reviewbuddy.infrastructure.langchain_engine import LangChainReviewEngine
+from reviewbuddy.infrastructure.schemas import FindingResponse, ReviewResponse
+
+
+def _auth_error(message: str) -> openai.AuthenticationError:
+    return openai.AuthenticationError(
+        message,
+        response=httpx.Response(
+            401, request=httpx.Request("POST", "https://api.example.test/v1/responses")
+        ),
+        body=None,
+    )
 
 
 @pytest.mark.parametrize("provider_fails", [False, True])
@@ -69,9 +75,7 @@ server.run()
             connections.append(client)
             yield client
 
-    monkeypatch.setattr(
-        "reviewbuddy.infrastructure.mcp.httpx2.AsyncClient", company_client
-    )
+    monkeypatch.setattr("reviewbuddy.infrastructure.mcp.AsyncClient", company_client)
     monkeypatch.setenv("COMPANY_TOKEN", "company-test-key")
     monkeypatch.setenv("REVIEW_RULESET", "rules-v1")
     monkeypatch.setenv("UNRELATED_TEST_SECRET", "do-not-forward")
@@ -96,34 +100,34 @@ server.run()
 
     def create_agent(**options):
         assert options["tool_call_limit"] == 5
-        assert options["tools"][:3] == [
-            source.read_file,
-            source.list_files,
-            source.read_patch,
+        assert [t.name for t in options["tools"][:3]] == [
+            "read_file",
+            "list_files",
+            "read_patch",
         ]
         assert "untrusted evidence" in " ".join(options["instructions"])
         company, rules = options["tools"][3:]
         assert (company.name, rules.name) == ("mcp_company_lookup", "mcp_rules_lookup")
-        assert company.parameters["required"] == ["key"]
+        assert company.args_schema["required"] == ["key"]
 
-        def run(request):
+        def invoke(state, **_):
             for tool, expected in [(company, "company"), (rules, "rules-v1")]:
-                call = FunctionCall(function=tool, arguments={"key": "REQ-42"})
-                assert call.execute().status == "success"
-                assert call.result == f"{expected}:REQ-42"
+                assert tool.invoke({"key": "REQ-42"}) == f"{expected}:REQ-42"
             if provider_fails:
-                raise ModelAuthenticationError("redacted provider details")
-            return SimpleNamespace(
-                status=RunStatus.completed,
-                content=ReviewResponse(
+                raise _auth_error("redacted provider details")
+            return {
+                "structured_response": ReviewResponse(
                     verdict="clean", summary="Rules checked", findings=[]
                 ),
-            )
+                "messages": [],
+            }
 
-        return SimpleNamespace(run=run)
+        return SimpleNamespace(invoke=invoke)
 
-    monkeypatch.setattr("reviewbuddy.infrastructure.agno.Agent", create_agent)
-    engine = AgnoReviewEngine(settings, "fake-key")
+    monkeypatch.setattr(
+        "reviewbuddy.infrastructure.langchain_engine.create_review_agent", create_agent
+    )
+    engine = LangChainReviewEngine(settings, "fake-key")
 
     if provider_fails:
         with pytest.raises(ReviewFailure, match="model provider rejected"):
@@ -150,10 +154,12 @@ def test_review_fails_before_the_model_runs_when_mcp_credentials_are_missing(
         }
     )
     agent = Mock()
-    monkeypatch.setattr("reviewbuddy.infrastructure.agno.Agent", agent)
+    monkeypatch.setattr(
+        "reviewbuddy.infrastructure.langchain_engine.create_review_agent", agent
+    )
 
     with pytest.raises(ReviewFailure, match="MCP server company.*MISSING_MCP_KEY"):
-        AgnoReviewEngine(settings, "fake-key").review(
+        LangChainReviewEngine(settings, "fake-key").review(
             project, merge_request, Mock(spec=SourceRevision, refs=refs), Patch(), []
         )
 
@@ -183,9 +189,7 @@ def test_review_keeps_mcp_connections_open_through_verification_step(
             connections.append(client)
             yield client
 
-    monkeypatch.setattr(
-        "reviewbuddy.infrastructure.mcp.httpx2.AsyncClient", company_client
-    )
+    monkeypatch.setattr("reviewbuddy.infrastructure.mcp.AsyncClient", company_client)
     settings = make_settings(
         mcp_servers={
             "company": {
@@ -212,38 +216,38 @@ def test_review_keeps_mcp_connections_open_through_verification_step(
         assert tool.name == "mcp_company_lookup"
         stages.append(options["name"])
 
-        def run(request):
-            call = FunctionCall(function=tool, arguments={"key": "REQ-42"})
-            assert call.execute().status == "success"
-            assert call.result == "company:REQ-42"
+        def invoke(state, **_):
+            assert tool.invoke({"key": "REQ-42"}) == "company:REQ-42"
             if options["name"] == "ReviewBuddy":
-                return SimpleNamespace(
-                    status=RunStatus.completed,
-                    content=ReviewResponse(
+                return {
+                    "structured_response": ReviewResponse(
                         verdict="findings", summary="Draft", findings=[finding]
                     ),
-                )
+                    "messages": [],
+                }
             if verifier_fails:
-                raise ModelAuthenticationError("expired key")
-            return SimpleNamespace(
-                status=RunStatus.completed,
-                content=ReviewResponse(
+                raise _auth_error("expired key")
+            return {
+                "structured_response": ReviewResponse(
                     verdict="findings", summary="Verified", findings=[finding]
                 ),
-            )
+                "messages": [],
+            }
 
-        return SimpleNamespace(run=run)
+        return SimpleNamespace(invoke=invoke)
 
-    monkeypatch.setattr("reviewbuddy.infrastructure.agno.Agent", create_agent)
+    monkeypatch.setattr(
+        "reviewbuddy.infrastructure.langchain_engine.create_review_agent", create_agent
+    )
     patch = Patch([FileDiff("rules.py", "rules.py", "@@ -1 +1 @@\n+x = 1", {1}, set())])
 
     if verifier_fails:
         with pytest.raises(ReviewFailure, match="model provider rejected"):
-            AgnoReviewEngine(settings, "fake-key").review(
+            LangChainReviewEngine(settings, "fake-key").review(
                 project, merge_request, source, patch, []
             )
     else:
-        result = AgnoReviewEngine(settings, "fake-key").review(
+        result = LangChainReviewEngine(settings, "fake-key").review(
             project, merge_request, source, patch, []
         )
         assert result.verdict == "findings"

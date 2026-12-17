@@ -457,7 +457,7 @@ const PROVIDERS = {
       "# Optional when not using Workload Identity or GCE/GKE metadata:",
       "# GOOGLE_APPLICATION_CREDENTIALS=/etc/reviewbuddy/gcp-credentials.json",
     ],
-    note: "Gemini models use Agno's Vertex AI Gemini adapter; model IDs starting with claude- route to Agno's Vertex AI Claude adapter.",
+    note: "Gemini models use LangChain's ChatGoogleGenerativeAI Vertex AI backend; model IDs starting with claude- route to ChatAnthropic backed by anthropic.AnthropicVertex.",
   },
   deepseek: {
     name: "DeepSeek",
@@ -506,10 +506,10 @@ const PROVIDERS = {
     defaultContext: "",
     defaultMaxOutput: "",
     authBadge: "API key",
-    docsUrl: "https://docs.agno.com/models/providers/native/mistral/overview",
-    docsLabel: "Agno Mistral setup",
+    docsUrl: "https://docs.langchain.com/oss/python/integrations/chat/mistralai",
+    docsLabel: "LangChain Mistral setup",
     summary:
-      "Connect directly to Mistral Large through Agno's native Mistral adapter. Uses the selected model's default reasoning behavior.",
+      "Connect directly to Mistral Large through LangChain's native Mistral adapter. Uses the selected model's default reasoning behavior.",
     envLines: ["MISTRAL_API_KEY=your_mistral_api_key"],
     note: "Choose a Mistral model with reliable function calling so the agent can call read_file, list_files, and read_patch.",
   },
@@ -523,8 +523,8 @@ const PROVIDERS = {
     defaultContext: "",
     defaultMaxOutput: "",
     authBadge: "API key",
-    docsUrl: "https://docs.agno.com/models/providers/native/xai/overview",
-    docsLabel: "Agno xAI setup",
+    docsUrl: "https://docs.langchain.com/oss/python/integrations/chat/xai",
+    docsLabel: "LangChain xAI setup",
     summary:
       "Run Grok 4.5 for GitLab reviews with optional reasoning effort configuration and native tool calling.",
     envLines: ["XAI_API_KEY=your_xai_api_key"],
@@ -580,8 +580,8 @@ const PROVIDERS = {
     defaultContext: "",
     defaultMaxOutput: "",
     authBadge: "Key + Endpoint",
-    docsUrl: "https://docs.agno.com/models/providers/cloud/azure-openai/overview",
-    docsLabel: "Agno Azure OpenAI setup",
+    docsUrl: "https://docs.langchain.com/oss/python/integrations/chat/azure_chat_openai",
+    docsLabel: "LangChain Azure OpenAI setup",
     summary:
       "Target your enterprise Azure OpenAI deployment. Set model.id to your exact Azure deployment name and supply your resource endpoint.",
     envLines: [

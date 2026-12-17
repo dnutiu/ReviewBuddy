@@ -1,7 +1,6 @@
 """Exercise the DeepSeek review workflow against simulated HTTP responses."""
 
 import json
-from functools import partial
 from types import SimpleNamespace
 
 import httpx
@@ -10,7 +9,7 @@ from openai import OpenAI
 
 from reviewbuddy.application.ports import ReviewFailure
 from reviewbuddy.domain.reviews import Patch, ReviewResult
-from reviewbuddy.infrastructure.agno import AgnoReviewEngine
+from reviewbuddy.infrastructure.langchain_engine import LangChainReviewEngine
 
 
 @pytest.mark.parametrize("model_id", ["deepseek-flash", "deepseek-v4-pro"])
@@ -70,7 +69,7 @@ def test_deepseek_reviews_with_json_output_and_tool_calls(
     requests = []
 
     def respond(request):
-        assert request.url == "https://api.deepseek.com/chat/completions"
+        assert request.url == "https://api.deepseek.com/v1/chat/completions"
         assert request.headers["Authorization"] == "Bearer fake-key"
         assert request.extensions["timeout"]["read"] == 45
         body = json.loads(request.content)
@@ -100,10 +99,12 @@ def test_deepseek_reviews_with_json_output_and_tool_calls(
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
         monkeypatch.setattr(
-            "agno.models.openai.chat.OpenAIClient",
-            partial(OpenAI, http_client=http_client),
+            "langchain_deepseek.chat_models.openai.OpenAI",
+            lambda *args, **kwargs: OpenAI(
+                *args, **{**kwargs, "http_client": http_client}
+            ),
         )
-        engine = AgnoReviewEngine(settings, "fake-key")
+        engine = LangChainReviewEngine(settings, "fake-key")
         if blank_answer:
             with pytest.raises(ReviewFailure, match="empty JSON review response"):
                 engine.review(project, merge_request, source, Patch(), [])

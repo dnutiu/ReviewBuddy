@@ -1,1 +1,1 @@
-"""Adapters for persistence, GitLab, Git checkouts, and Agno."""
+"""Adapters for persistence, GitLab, Git checkouts, and LangChain/LangGraph."""

@@ -4,7 +4,8 @@
 
 <h1 align="center">ReviewBuddy</h1>
 
-ReviewBuddy is a self-hosted GitLab merge request reviewer powered by Agno.
+ReviewBuddy is a self-hosted GitLab merge request reviewer powered by LangChain,
+LangGraph, and DeepAgents.
 It checks the exact diff, reads related source files, and posts
 actionable findings as inline GitLab threads. Each review includes a summary,
 and clean reviews can optionally be approved.
@@ -107,8 +108,8 @@ Set `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` (for example `global` or
 Credentials (Workload Identity, GCE/GKE metadata, `gcloud auth application-default login`,
 or a mounted service account JSON key referenced by
 `GOOGLE_APPLICATION_CREDENTIALS`). ReviewBuddy routes Gemini models through
-Agno's Vertex AI Gemini adapter and `claude-*` model IDs through Agno's
-Vertex AI Claude adapter.
+LangChain's `ChatGoogleGenerativeAI` Vertex AI backend (`vertexai=True`) and
+`claude-*` model IDs through `ChatAnthropic` backed by `anthropic.AnthropicVertex`.
 [Vertex AI Gemini models](https://cloud.google.com/vertex-ai/generative-ai/docs/models)
 
 ```yaml
@@ -159,7 +160,7 @@ the patch, instructions, and tool results.
 #### Mistral
 
 Set `MISTRAL_API_KEY` to use Mistral Large.
-[Agno Mistral setup](https://docs.agno.com/models/providers/native/mistral/overview)
+[LangChain Mistral integration](https://docs.langchain.com/oss/python/integrations/chat/mistralai)
 
 ```yaml
 model:
@@ -170,7 +171,7 @@ model:
 #### xAI
 
 Set `XAI_API_KEY` to use Grok 4.5.
-[Agno xAI setup](https://docs.agno.com/models/providers/native/xai/overview)
+[LangChain xAI integration](https://docs.langchain.com/oss/python/integrations/chat/xai)
 
 ```yaml
 model:
@@ -214,7 +215,7 @@ model:
 Set `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_ENDPOINT` (for example,
 `https://your-resource.openai.azure.com`). Set `id` to your exact Azure
 deployment name. `AZURE_OPENAI_API_VERSION` defaults to `2024-10-21`.
-[Agno Azure OpenAI setup](https://docs.agno.com/models/providers/cloud/azure-openai/overview)
+[LangChain Azure OpenAI integration](https://docs.langchain.com/oss/python/integrations/chat/azure_chat_openai)
 
 ```yaml
 model:
@@ -320,9 +321,10 @@ Check that new list endpoints follow the pagination convention used by adjacent
 endpoints.
 ```
 
-The `name` must match the folder name. ReviewBuddy loads skills from the active
-skills directory for each review. Mount skills from sources you trust, since
-Agno can execute scripts bundled with a skill.
+The `name` must match the folder name. ReviewBuddy loads skills read-only
+through DeepAgents `SkillsMiddleware` for each review (progressive disclosure
+via the `load_skill` tool, without executing scripts). Mount skills only from
+trusted sources so review instructions cannot be tampered with.
 
 Compose mounts `./skills` read-only at `/etc/reviewbuddy/skills`. Set
 `REVIEWBUDDY_SKILLS_DIR=./my-review-skills` in `.env` to mount another existing
@@ -434,9 +436,9 @@ including Markdown links. You can link up to eight companions. All participating
 MRs should be open and ready for review.
 
 ReviewBuddy checks the pinned diffs and source files together using a two-stage
-Agno workflow (parallel per-MR contract extraction followed by cross-MR
-synthesis and deterministic citation verification) and posts one advisory
-compatibility report on the declaring MR. A finding cites both sides of the
+LangGraph workflow (parallel per-MR contract extraction via `Send` followed by
+cross-MR synthesis and deterministic citation verification) and posts one
+advisory compatibility report on the declaring MR. A finding cites both sides of the
 mismatch. The report identifies missing references and gaps in coverage.
 Individual merge requests receive their usual reviews and approval decisions.
 Set `review.workflow.compatibility_two_stage: false` (or
@@ -489,13 +491,14 @@ Remove the MR references to mark the report inactive.
   `review.repository_retention_days` in YAML or
   `REVIEW__REPOSITORY_RETENTION_DAYS` in the service environment to change
   the retention period.
-- The default prompt prioritizes actionable regressions, with Agno skills for
-  correctness, defensive security, compatibility, test coverage, and code
+- The default prompt prioritizes actionable regressions, with DeepAgents skills
+  for correctness, defensive security, compatibility, test coverage, and code
   structure. ReviewBuddy sends diff
   and relevant source text to the configured model provider. Its code tools read
   tracked Git blobs, paths, and diff hunks (`read_file`, `list_files`, and
   `read_patch`), and reviewing a change never runs project code. Inside the
-  Agno adapter, each review runs as an Agno `Workflow`: after the primary
+  LangChain/LangGraph adapter, each review runs as a stateless LangGraph
+  `StateGraph`: after the primary
   reviewer completes, ReviewBuddy deterministically checks finding line anchors
   and suggestion ranges and, when candidate findings exist and
   `review.workflow.verify_findings` is `true` (default), runs a conditional
@@ -519,11 +522,12 @@ Remove the MR references to mark the report inactive.
   reason. The comment can be retried independently and is skipped if the MR or
   revision is superseded or its review has since completed. Redeliver a failed
   webhook in GitLab to retry the review.
-- `memory.sqlite3` stores Agno project entities using the GitLab instance,
-  numeric namespace ID, and numeric project ID. The agent receives recent
-  published review outcomes as historical context. The store records review
-  verdicts and counts, while the repository cache keeps the source locally.
-  [Agno Entity Memory](https://docs.agno.com/learning/stores/entity-memory)
+- `memory.sqlite3` stores per-project review history records keyed by the GitLab
+  instance, numeric namespace ID, and numeric project ID. The agent receives
+  recent published review outcomes as historical context. The store records
+  review verdicts and counts (keeping backward compatibility with existing
+  `project_memory` JSON records), while the repository cache keeps the source
+  locally.
 
 ## Architecture
 
@@ -534,9 +538,12 @@ Remove the MR references to mark the report inactive.
   external services.
 - `infrastructure/` implements those interfaces. `SqliteReviewRepository`
   persists jobs and publication plans, `SqliteProjectMemoryRepository`
-  persists project memory, `GitCheckout` handles source code clones, and
-  `AgnoReviewEngine` orchestrates multi-step Agno workflows (`agno_workflow.py`)
-  for finding verification and two-stage compatibility analysis.
+  persists project memory, `GitCheckout` handles source code clones,
+  `llm_models.py` builds the 11 LangChain provider models, `skills.py` loads
+  read-only review skills via DeepAgents `SkillsMiddleware`, and
+  `LangChainReviewEngine` orchestrates multi-step LangGraph `StateGraph`
+  workflows (`langgraph_workflows.py`) for finding verification and two-stage
+  compatibility analysis.
   `ReviewTask` builds the service connections inside each child process.
 - `interfaces/` serves health checks and webhooks. `bootstrap.py` wires the
   concrete adapters to the application, starts the coordinator, and starts the

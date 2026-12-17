@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from reviewbuddy.domain.reviews import Patch, ReviewResult
-from reviewbuddy.infrastructure.agno import AgnoReviewEngine
+from reviewbuddy.infrastructure.langchain_engine import LangChainReviewEngine
 
 
 def test_bedrock_reviews_with_json_output_and_tool_calls(
@@ -35,12 +35,15 @@ def test_bedrock_reviews_with_json_output_and_tool_calls(
         },
     }
     client = Mock()
+    client.meta.region_name = "us-east-1"
+    usage = {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120}
     client.converse.side_effect = [
         {
             "stopReason": "tool_use",
             "output": {
                 "message": {"role": "assistant", "content": [{"toolUse": tool_use}]}
             },
+            "usage": dict(usage),
         },
         {
             "stopReason": "end_turn",
@@ -50,13 +53,14 @@ def test_bedrock_reviews_with_json_output_and_tool_calls(
                     "content": [{"text": json.dumps(review)}],
                 }
             },
+            "usage": dict(usage),
         },
     ]
     monkeypatch.setattr(
-        "reviewbuddy.infrastructure.agno.boto3.client", Mock(return_value=client)
+        "reviewbuddy.infrastructure.llm_models.boto3.client", Mock(return_value=client)
     )
 
-    result = AgnoReviewEngine(settings, None).review(
+    result = LangChainReviewEngine(settings, None).review(
         project, merge_request, source, Patch(), []
     )
 
@@ -67,7 +71,9 @@ def test_bedrock_reviews_with_json_output_and_tool_calls(
     tools = first["toolConfig"]["tools"]
     assert "read_file" in {tool["toolSpec"]["name"] for tool in tools}
     result_block = second["messages"][-1]["content"][0]["toolResult"]
-    assert result_block == {
-        "toolUseId": "call_read",
-        "content": [{"json": {"result": "enabled = True"}}],
-    }
+    assert result_block["toolUseId"] == "call_read"
+    assert any(
+        item.get("text") == "enabled = True"
+        or item.get("json") == {"result": "enabled = True"}
+        for item in result_block["content"]
+    )

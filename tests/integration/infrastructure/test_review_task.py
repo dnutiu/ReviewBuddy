@@ -72,7 +72,7 @@ def test_worker_uses_retry_prompt_after_first_attempt(task, refs, attempts, retr
     with (
         patch("reviewbuddy.infrastructure.review_task.GitLabGateway"),
         patch("reviewbuddy.infrastructure.review_task.ReviewMergeRequest"),
-        patch("reviewbuddy.infrastructure.review_task.AgnoReviewEngine") as engine,
+        patch("reviewbuddy.infrastructure.review_task.LangChainReviewEngine") as engine,
     ):
         assert task(Job("delivery", 42, 3, refs.head_sha, attempts)) is None
 
