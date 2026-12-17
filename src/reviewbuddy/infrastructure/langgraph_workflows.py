@@ -49,6 +49,7 @@ class StepRunner(Protocol):
         schema: type[Result],
         invalid_message: str,
         tool_call_limit: int,
+        extra_tool_calls: int = 0,
     ) -> Result: ...
 
 
@@ -116,6 +117,7 @@ def run_review_workflow(
     model_config: ModelConfig,
     workflow_config: WorkflowConfig,
     max_tool_calls: int,
+    primary_extra_tool_calls: int = 0,
     project: Project,
     mr: MergeRequest,
     patch: Patch,
@@ -151,6 +153,7 @@ def run_review_workflow(
             schema=review_schema,
             invalid_message="The review agent did not return a completed structured result.",
             tool_call_limit=max_tool_calls,
+            extra_tool_calls=primary_extra_tool_calls,
         )
         return {"draft": result}
 

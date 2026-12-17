@@ -1256,7 +1256,7 @@ def test_real_create_review_agent_runs_deepagents_skills_and_tool_call_limit(
 
     settings = make_settings(
         model={"provider": "aws-bedrock", "id": "amazon.nova-pro-v1:0"},
-        review={"max_tool_calls": 2},
+        review={"max_tool_calls": 1},
     )
     monkeypatch.setattr(
         "reviewbuddy.infrastructure.langchain_engine.build_model",
@@ -1274,7 +1274,7 @@ def test_real_create_review_agent_runs_deepagents_skills_and_tool_call_limit(
     assert isinstance(first_system.content, str)
     assert "review-correctness" in first_system.content
     assert "load_skill" in first_system.content
-    # First tool loaded SKILL.md, second read Git file, third was blocked by ToolCallLimitMiddleware.
+    # load_skill does not consume max_tool_calls=1, so read_file runs and only list_files is blocked.
     final_turn = seen_messages[-1]
     tool_messages = [m for m in final_turn if isinstance(m, ToolMessage)]
     assert len(tool_messages) == 3
@@ -1282,10 +1282,107 @@ def test_real_create_review_agent_runs_deepagents_skills_and_tool_call_limit(
     assert tool_messages[1].content == "1: enabled = True"
     assert "limit" in tool_messages[2].content.lower()
     source.list_files.assert_not_called()
-    # Once the tool budget is exhausted, the next model turn receives the stop notice.
+    # After load_skill (turn 1) budget is NOT exhausted; after read_file (turn 2) it IS exhausted.
+    after_skill_system = seen_messages[1][0]
+    assert isinstance(after_skill_system, SystemMessage)
+    assert "Tool call budget exhausted" not in after_skill_system.content
     exhausted_system = seen_messages[2][0]
     assert isinstance(exhausted_system, SystemMessage)
     assert "Tool call budget exhausted" in exhausted_system.content
+
+
+def test_load_skill_has_separate_budget_cap_independent_of_source_tools(
+    make_settings, project, merge_request, source, tmp_path, monkeypatch
+):
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import ToolMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    skill_dir = tmp_path / "review-only-one"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: review-only-one\ndescription: Single skill.\n---\n\nCheck one thing.\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("REVIEWBUDDY_SKILLS_DIR", str(tmp_path))
+    source.read_file.return_value = "1: ok"
+    source.list_files.return_value = "app.py"
+    source.read_patch.return_value = "@@ -1 +1 @@\n+ok"
+
+    # 1 skill -> separate load_skill budget = 1 + 2 = 3; 4th load_skill is blocked,
+    # while read_file still succeeds under max_tool_calls=1.
+    responses = iter(
+        [
+            *(
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": f"skill_{index}",
+                            "name": "load_skill",
+                            "args": {"skill": "review-only-one"},
+                        }
+                    ],
+                )
+                for index in range(4)
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "source_1",
+                        "name": "read_file",
+                        "args": {
+                            "path": "app.py",
+                            "revision": "head",
+                            "start_line": 1,
+                            "line_count": 1,
+                        },
+                    }
+                ],
+            ),
+            AIMessage(
+                content=json.dumps(
+                    {"verdict": "clean", "summary": "Checked.", "findings": []}
+                )
+            ),
+        ]
+    )
+    seen_messages: list[list[object]] = []
+
+    class SkillCapModel(BaseChatModel):
+        @property
+        def _llm_type(self) -> str:
+            return "skill-cap"
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            seen_messages.append(list(messages))
+            return ChatResult(generations=[ChatGeneration(message=next(responses))])
+
+    settings = make_settings(
+        model={"provider": "aws-bedrock", "id": "amazon.nova-pro-v1:0"},
+        review={"max_tool_calls": 1},
+    )
+    monkeypatch.setattr(
+        "reviewbuddy.infrastructure.langchain_engine.build_model",
+        lambda *_args: SkillCapModel(),
+    )
+
+    result = LangChainReviewEngine(settings, None).review(
+        project, merge_request, source, Patch(), []
+    )
+
+    assert result == ReviewResult("clean", "Checked.", [])
+    tool_messages = [m for m in seen_messages[-1] if isinstance(m, ToolMessage)]
+    assert len(tool_messages) == 5
+    assert all("Check one thing." in msg.content for msg in tool_messages[:3])
+    assert "load_skill" in tool_messages[3].content
+    assert "limit exceeded" in tool_messages[3].content.lower()
+    assert tool_messages[4].content == "1: ok"
+    source.read_file.assert_called_once()
 
 
 def test_default_24_sequential_tool_calls_complete_without_hitting_recursion_limit(

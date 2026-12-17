@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from typing import Any, Literal
 
@@ -16,7 +16,7 @@ from langchain.agents.middleware import ToolCallLimitMiddleware
 from langchain.agents.middleware.types import ModelRequest
 from langchain.agents.structured_output import ProviderStrategy, StructuredOutputError
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.errors import GraphRecursionError
 from pydantic import BaseModel, ValidationError
@@ -73,8 +73,86 @@ _TOOL_BUDGET_EXHAUSTED_NOTICE = (
 )
 
 
+def _skill_call_limit(skills: ReviewSkills | None) -> int:
+    """Reserve a bounded per-run budget for read-only load_skill calls."""
+    if skills is None or skills.tool is None:
+        return 0
+    return max(len(skills.metadata), 1) + 2
+
+
 class _ReviewToolCallLimitMiddleware(ToolCallLimitMiddleware):
-    """Enforce the tool-call budget and tell the model to finalize once exhausted."""
+    """Enforce source/MCP and skill tool budgets separately and nudge finalization."""
+
+    def __init__(
+        self,
+        *,
+        run_limit: int,
+        separate_limits: Mapping[str, int] | None = None,
+    ) -> None:
+        super().__init__(run_limit=run_limit, exit_behavior="continue")
+        self._separate_limits = dict(separate_limits or {})
+
+    def after_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        messages = state.get("messages", [])
+        if not messages:
+            return None
+        last_ai_message = next(
+            (msg for msg in reversed(messages) if isinstance(msg, AIMessage)),
+            None,
+        )
+        if last_ai_message is None or not last_ai_message.tool_calls:
+            return None
+
+        thread_counts = dict(state.get("thread_tool_call_count", {}))
+        run_counts = dict(state.get("run_tool_call_count", {}))
+        default_key = self.tool_name or "__all__"
+        blocked_messages: list[ToolMessage] = []
+        updated = False
+
+        for tool_call in last_ai_message.tool_calls:
+            tool_name = tool_call["name"]
+            if tool_name in self._separate_limits:
+                bucket = tool_name
+                limit = self._separate_limits[tool_name]
+            else:
+                bucket = default_key
+                limit = self.run_limit
+            if limit is None:
+                continue
+            current = run_counts.get(bucket, 0)
+            updated = True
+            if current + 1 > limit:
+                run_counts[bucket] = current + 1
+                reason = (
+                    f"Tool call limit exceeded for '{tool_name}'. "
+                    "Do not call this tool again."
+                    if bucket == tool_name
+                    else "Tool call limit exceeded. Do not make any more tool calls."
+                )
+                blocked_messages.append(
+                    ToolMessage(
+                        content=reason,
+                        tool_call_id=tool_call["id"],
+                        name=tool_name,
+                        status="error",
+                    )
+                )
+            else:
+                run_counts[bucket] = current + 1
+                thread_counts[bucket] = thread_counts.get(bucket, 0) + 1
+
+        if not updated:
+            return None
+        result: dict[str, Any] = {
+            "thread_tool_call_count": thread_counts,
+            "run_tool_call_count": run_counts,
+        }
+        if blocked_messages:
+            result["messages"] = blocked_messages
+        return result
+
+    async def aafter_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        return self.after_model(state, runtime)
 
     def _with_budget_notice(self, request: ModelRequest) -> ModelRequest:
         if self.run_limit is None:
@@ -110,13 +188,15 @@ class _ReviewToolCallLimitMiddleware(ToolCallLimitMiddleware):
         return await handler(self._with_budget_notice(request))
 
 
-def _agent_recursion_limit(tool_call_limit: int | None) -> int:
+def _agent_recursion_limit(
+    tool_call_limit: int | None, *, extra_tool_calls: int = 0
+) -> int:
     """Give LangGraph enough supersteps for every middleware hook and tool turn."""
     if tool_call_limit is None:
         return 25
     # Each tool turn executes up to 4 supersteps (before_model, model,
-    # after_model, tools); leave headroom for blocked attempts and final synthesis.
-    return max(60, tool_call_limit * 5 + 20)
+    # after_model, tools); include any separate skill budget plus synthesis margin.
+    return max(60, (tool_call_limit + extra_tool_calls) * 5 + 20)
 
 
 def create_review_agent(
@@ -134,15 +214,17 @@ def create_review_agent(
     """Build a compiled LangChain agent with guardrails, skills, and output mode."""
     middleware: list[Any] = []
     agent_tools: list[BaseTool] = list(tools)
+    separate_limits: dict[str, int] = {}
     if skills is not None and skills.middleware is not None:
         middleware.append(skills.middleware)
         if skills.tool is not None:
             agent_tools.append(skills.tool)
+            separate_limits[skills.tool.name] = _skill_call_limit(skills)
     if tool_call_limit is not None:
         middleware.append(
             _ReviewToolCallLimitMiddleware(
                 run_limit=tool_call_limit,
-                exit_behavior="continue",
+                separate_limits=separate_limits,
             )
         )
     return create_agent(
@@ -382,11 +464,14 @@ class LangChainReviewEngine:
         schema: type[Result],
         invalid_message: str,
         tool_call_limit: int,
+        extra_tool_calls: int = 0,
     ) -> Result:
         """Check context budget, run one agent step, and validate its structured result."""
         check_context_limit(self.settings.model, system_text, request)
         agent = build_agent()
-        recursion_limit = _agent_recursion_limit(tool_call_limit)
+        recursion_limit = _agent_recursion_limit(
+            tool_call_limit, extra_tool_calls=extra_tool_calls
+        )
         output = _run_model_call(
             self.settings.model,
             label,
@@ -798,6 +883,7 @@ class LangChainReviewEngine:
         *,
         part_context: ReviewPartContext | None = None,
         has_open_threads: bool = False,
+        skills: ReviewSkills | None = None,
     ) -> Any:
         settings = self.settings
         model = build_model(settings.model, self.api_key)
@@ -848,7 +934,7 @@ class LangChainReviewEngine:
             model=model,
             description=settings.system_prompt,
             instructions=instructions,
-            skills=load_review_skills(),
+            skills=skills if skills is not None else load_review_skills(),
             tools=self._source_tools(source, mcp_tools),
             tool_call_limit=settings.review.max_tool_calls,
             output_schema=ReviewResponse,
@@ -1002,6 +1088,7 @@ class LangChainReviewEngine:
         def execute_workflow(
             mcp_tools: tuple[StructuredTool, ...] = (),
         ) -> ReviewResponse:
+            skills = load_review_skills()
             verifier_desc, verifier_instr = self._verifier_prompt_parts(
                 part_context=part_context,
                 has_open_threads=has_open_threads,
@@ -1011,6 +1098,7 @@ class LangChainReviewEngine:
                 model_config=self.settings.model,
                 workflow_config=self.settings.review.workflow,
                 max_tool_calls=self.settings.review.max_tool_calls,
+                primary_extra_tool_calls=_skill_call_limit(skills),
                 project=project,
                 mr=mr,
                 patch=patch,
@@ -1023,6 +1111,7 @@ class LangChainReviewEngine:
                     mcp_tools,
                     part_context=part_context,
                     has_open_threads=has_open_threads,
+                    skills=skills,
                 ),
                 build_verifier_agent=lambda: self._build_verifier_agent(
                     source,
