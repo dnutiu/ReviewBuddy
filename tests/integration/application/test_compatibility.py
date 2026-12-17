@@ -7,7 +7,6 @@ from threading import Event
 from unittest.mock import Mock, call
 
 import pytest
-from agno.run.base import RunStatus
 from starlette.testclient import TestClient
 
 from reviewbuddy.application.compatibility import ReviewCompatibility
@@ -19,14 +18,15 @@ from reviewbuddy.domain.compatibility import (
     Evidence,
 )
 from reviewbuddy.domain.merge_requests import DiffRefs, Project
-from reviewbuddy.infrastructure import agno, git as git_adapter
-from reviewbuddy.infrastructure.agno import (
+from reviewbuddy.infrastructure import git as git_adapter
+from reviewbuddy.infrastructure import langchain_engine
+from reviewbuddy.infrastructure.git import GitCheckout, git
+from reviewbuddy.infrastructure.review_task import ReviewTask
+from reviewbuddy.infrastructure.schemas import (
     CompatibilityResponse,
     ContractItem,
     MemberContractResponse,
 )
-from reviewbuddy.infrastructure.git import GitCheckout, git
-from reviewbuddy.infrastructure.review_task import ReviewTask
 from reviewbuddy.infrastructure.sqlite import (
     SqliteProjectMemoryRepository,
     SqliteReviewRepository,
@@ -144,7 +144,8 @@ def test_review_compares_pinned_repositories_and_publishes_verified_evidence(
         agent = Mock()
         agents.append((kwargs["name"], agent))
 
-        def run(payload):
+        def invoke(state, **_):
+            payload = state["messages"][0]["content"]
             if kwargs["output_schema"] is MemberContractResponse:
                 member_data = json.loads(payload.split("\n\n", 1)[1])
                 read_file, list_files, read_patch = kwargs["tools"]
@@ -155,9 +156,18 @@ def test_review_compares_pinned_repositories_and_publishes_verified_evidence(
                 if member_data["member"] == 1:
                     assert member_data["diff_refs"]["head_sha"] == requests[OWNER].sha
                     assert "response.userId" in member_data["files"][0]["patch"]
-                    assert "contract.txt" in list_files()
-                    assert "response.userId" in read_file("contract.txt", "head", 1, 1)
-                    assert "response.userId" in read_patch("contract.txt")
+                    assert "contract.txt" in list_files.invoke({})
+                    assert "response.userId" in read_file.invoke(
+                        {
+                            "path": "contract.txt",
+                            "revision": "head",
+                            "start_line": 1,
+                            "line_count": 1,
+                        }
+                    )
+                    assert "response.userId" in read_patch.invoke(
+                        {"path": "contract.txt"}
+                    )
                     item = ContractItem(
                         kind="payload",
                         role="consumer",
@@ -172,8 +182,15 @@ def test_review_compares_pinned_repositories_and_publishes_verified_evidence(
                         member_data["diff_refs"]["head_sha"] == requests[COMPANION].sha
                     )
                     assert "return { id:" in member_data["files"][0]["patch"]
-                    assert "contract.txt" in list_files()
-                    assert "return { id:" in read_file("contract.txt", "head", 1, 1)
+                    assert "contract.txt" in list_files.invoke({})
+                    assert "return { id:" in read_file.invoke(
+                        {
+                            "path": "contract.txt",
+                            "revision": "head",
+                            "start_line": 1,
+                            "line_count": 1,
+                        }
+                    )
                     item = ContractItem(
                         kind="payload",
                         role="producer",
@@ -183,12 +200,12 @@ def test_review_compares_pinned_repositories_and_publishes_verified_evidence(
                         path="contract.txt",
                         line=1,
                     )
-                return Mock(
-                    status=RunStatus.completed,
-                    content=MemberContractResponse(
+                return {
+                    "structured_response": MemberContractResponse(
                         summary="Extracted", contracts=[item], incomplete=False
                     ),
-                )
+                    "messages": [],
+                }
 
             frontend, backend = json.loads(payload.split("\n\n", 1)[1])
             assert frontend["diff_refs"]["head_sha"] == requests[OWNER].sha
@@ -198,9 +215,19 @@ def test_review_compares_pinned_repositories_and_publishes_verified_evidence(
             )
             assert backend["extracted_contracts"]["contracts"][0]["identifier"] == "id"
             read_file, list_files, read_patch = kwargs["tools"]
-            assert "backend!7" in list_files(2)
-            assert "return { id:" in read_file(2, "contract.txt", "head", 1, 1)
-            assert "return { id:" in read_patch(2, "contract.txt")
+            assert "backend!7" in list_files.invoke({"member": 2})
+            assert "return { id:" in read_file.invoke(
+                {
+                    "member": 2,
+                    "path": "contract.txt",
+                    "revision": "head",
+                    "start_line": 1,
+                    "line_count": 1,
+                }
+            )
+            assert "return { id:" in read_patch.invoke(
+                {"member": 2, "path": "contract.txt"}
+            )
             assert kwargs["tool_call_limit"] == settings.review.max_tool_calls
             finding = {
                 "title": "User ID field mismatch",
@@ -219,13 +246,13 @@ def test_review_compares_pinned_repositories_and_publishes_verified_evidence(
             response = CompatibilityResponse.model_validate(
                 {"incomplete": False, "findings": [finding]}
             )
-            return Mock(status=RunStatus.completed, content=response)
+            return {"structured_response": response, "messages": []}
 
-        agent.run.side_effect = run
+        agent.invoke.side_effect = invoke
         return agent
 
-    monkeypatch.setattr(agno, "Agent", make_agent)
-    monkeypatch.setattr(agno, "build_model", Mock())
+    monkeypatch.setattr(langchain_engine, "create_review_agent", make_agent)
+    monkeypatch.setattr(langchain_engine, "build_model", Mock())
     monkeypatch.setattr(
         "reviewbuddy.infrastructure.review_task.GitLabGateway", lambda *args: gateway
     )
@@ -279,13 +306,22 @@ def test_single_stage_compatibility_mode_compares_full_diffs_in_one_agent_call(
         agent = Mock()
         agents.append(agent)
 
-        def run(payload):
+        def invoke(state, **_):
+            payload = state["messages"][0]["content"]
             frontend, backend = json.loads(payload)
             assert "response.userId" in frontend["files"][0]["patch"]
             assert "return { id:" in backend["files"][0]["patch"]
             read_file, list_files = kwargs["tools"]
-            assert "backend!7" in list_files(2)
-            assert "return { id:" in read_file(2, "contract.txt", "head", 1, 1)
+            assert "backend!7" in list_files.invoke({"member": 2})
+            assert "return { id:" in read_file.invoke(
+                {
+                    "member": 2,
+                    "path": "contract.txt",
+                    "revision": "head",
+                    "start_line": 1,
+                    "line_count": 1,
+                }
+            )
             finding = {
                 "title": "User ID field mismatch",
                 "impact": "The caller reads an undefined user ID.",
@@ -303,13 +339,13 @@ def test_single_stage_compatibility_mode_compares_full_diffs_in_one_agent_call(
             response = CompatibilityResponse.model_validate(
                 {"incomplete": False, "findings": [finding]}
             )
-            return Mock(status=RunStatus.completed, content=response)
+            return {"structured_response": response, "messages": []}
 
-        agent.run.side_effect = run
+        agent.invoke.side_effect = invoke
         return agent
 
-    monkeypatch.setattr(agno, "Agent", make_agent)
-    monkeypatch.setattr(agno, "build_model", Mock())
+    monkeypatch.setattr(langchain_engine, "create_review_agent", make_agent)
+    monkeypatch.setattr(langchain_engine, "build_model", Mock())
     monkeypatch.setattr(
         "reviewbuddy.infrastructure.review_task.GitLabGateway", lambda *args: gateway
     )

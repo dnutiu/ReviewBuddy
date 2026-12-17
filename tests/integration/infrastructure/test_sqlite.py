@@ -242,6 +242,53 @@ def test_project_memory_keeps_recent_outcomes_isolated_by_namespace_and_project(
     assert reopened.recall("origin-a", 100) == []
 
 
+def test_project_memory_reads_and_appends_legacy_entity_memory_records(tmp_path):
+    path = tmp_path / "legacy-memory.sqlite3"
+    legacy_payload = {
+        "entity_id": "project_42",
+        "entity_type": "project",
+        "name": "org/project",
+        "description": None,
+        "properties": {},
+        "aliases": [],
+        "facts": [],
+        "events": [
+            {
+                "id": "2222e9dc",
+                "content": "MR !1 clean",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+            }
+        ],
+        "relationships": [],
+        "namespace": None,
+    }
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            """
+            CREATE TABLE project_memory (
+                namespace TEXT NOT NULL,
+                project_id INTEGER NOT NULL,
+                entity TEXT NOT NULL,
+                PRIMARY KEY (namespace, project_id)
+            )
+            """
+        )
+        db.execute(
+            "INSERT INTO project_memory VALUES (?, ?, ?)",
+            ("origin-a", 42, json.dumps(legacy_payload)),
+        )
+
+    memory = SqliteProjectMemoryRepository(path)
+
+    assert memory.recall("origin-a", 42) == ["MR !1 clean"]
+    memory.record("origin-a", 42, "org/project", "MR !2 findings (1)")
+    assert SqliteProjectMemoryRepository(path).recall("origin-a", 42) == [
+        "MR !1 clean",
+        "MR !2 findings (1)",
+    ]
+
+
 def test_review_chunks_persist_positions_digests_and_completion_across_reopen(
     tmp_path, refs
 ):

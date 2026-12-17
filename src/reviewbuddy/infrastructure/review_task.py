@@ -16,9 +16,10 @@ from ..application.review import ReviewMergeRequest, report_review_failure
 from ..application.worker import JobFailure, TaskResult
 from ..config import Settings
 from ..domain.reviews import MAX_REVIEW_PARTS, part_patch_bytes
-from .agno import AgnoReviewEngine, effective_context_tokens
 from .git import GitCheckout, merge_request_lock_path
 from .gitlab import GitLabGateway
+from .langchain_engine import LangChainReviewEngine
+from .llm_models import effective_context_tokens
 from .sqlite import SqliteProjectMemoryRepository, SqliteReviewRepository
 
 # Record unexpected worker errors with the affected merge request.
@@ -114,7 +115,7 @@ class ReviewTask:
                 config,
                 compatibility_owner=owner if job.compatibility else None,
             )
-            engine = AgnoReviewEngine(
+            engine = LangChainReviewEngine(
                 self.settings,
                 self.model_api_key.get_secret_value() if self.model_api_key else None,
                 retrying=job.attempts > 1,

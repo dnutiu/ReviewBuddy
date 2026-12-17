@@ -5,9 +5,10 @@ import sqlite3
 import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
-
-from agno.learn.schemas import EntityMemory
+from uuid import uuid4
 
 from ..application.publication import ChunkPlan, Note, PublicationPlan
 from ..application.repositories import (
@@ -496,8 +497,57 @@ class SqliteReviewRepository(
             )
 
 
+@dataclass
+class _ProjectMemoryRecord:
+    """Persist project review outcomes in the existing project_memory JSON shape."""
+
+    entity_id: str
+    entity_type: str = "project"
+    name: str | None = None
+    events: list[dict[str, str]] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> _ProjectMemoryRecord:
+        raw_events = data.get("events")
+        events = (
+            [
+                {str(k): str(v) for k, v in event.items()}
+                for event in raw_events
+                if isinstance(event, dict)
+            ]
+            if isinstance(raw_events, list)
+            else []
+        )
+        name = data.get("name")
+        return cls(
+            entity_id=str(data.get("entity_id", "")),
+            entity_type=str(data.get("entity_type", "project")),
+            name=name if isinstance(name, str) else None,
+            events=events,
+        )
+
+    def add_event(self, content: str) -> None:
+        timestamp = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        self.events.append(
+            {
+                "id": uuid4().hex[:8],
+                "content": content,
+                "created_at": timestamp,
+                "updated_at": timestamp,
+            }
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "entity_id": self.entity_id,
+            "entity_type": self.entity_type,
+            "name": self.name,
+            "events": self.events,
+        }
+
+
 class SqliteProjectMemoryRepository(ProjectMemoryRepository):
-    """Store recent review outcomes in an Agno memory record for each project."""
+    """Store recent review outcomes in a per-project JSON memory record."""
 
     def __init__(self, path: Path):
         """Create the project history table if it is missing."""
@@ -514,21 +564,23 @@ class SqliteProjectMemoryRepository(ProjectMemoryRepository):
 
     def _entity(
         self, db: sqlite3.Connection, namespace: str, project_id: int
-    ) -> EntityMemory:
+    ) -> _ProjectMemoryRecord:
         """Load the project memory record or start an empty one."""
         row = db.execute(
             "SELECT entity FROM project_memory WHERE namespace = ? AND project_id = ?",
             (namespace, project_id),
         ).fetchone()
         if row:
-            return EntityMemory.from_dict(json.loads(row[0]))
-        return EntityMemory(entity_id=f"project_{project_id}", entity_type="project")
+            return _ProjectMemoryRecord.from_dict(json.loads(row[0]))
+        return _ProjectMemoryRecord(
+            entity_id=f"project_{project_id}", entity_type="project"
+        )
 
     def recall(self, namespace: str, project_id: int) -> list[str]:
         """Return up to eight recent outcomes for the project."""
         with closing(sqlite3.connect(self.path)) as db:
             entity = self._entity(db, namespace, project_id)
-        return [event["content"] for event in entity.events[-8:]]
+        return [event["content"] for event in entity.events[-8:] if "content" in event]
 
     def record(self, namespace: str, project_id: int, name: str, outcome: str) -> None:
         """Save one outcome and keep the latest thirty events in the project's history."""

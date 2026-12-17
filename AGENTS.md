@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-ReviewBuddy is a Python 3.15 service. Under `src/reviewbuddy/`, `domain/` holds review rules and revision models, `application/` runs the workflow through interfaces, and `infrastructure/` implements Git, GitLab, SQLite, and Agno adapters. `interfaces/` serves HTTP endpoints and `bootstrap.py` wires the service together. Keep dependencies pointing toward the domain.
+ReviewBuddy is a Python 3.15 service. Under `src/reviewbuddy/`, `domain/` holds review rules and revision models, `application/` runs the workflow through interfaces, and `infrastructure/` implements Git, GitLab, SQLite, and LangChain/LangGraph/DeepAgents adapters. `interfaces/` serves HTTP endpoints and `bootstrap.py` wires the service together. Keep dependencies pointing toward the domain.
 
 Tests live in `tests/`. Review prompts live in `configuration.yaml`, and review skills live in `skills/` (or the directory set in `REVIEWBUDDY_SKILLS_DIR`). Compose mounts `./skills` (or `REVIEWBUDDY_SKILLS_DIR`) read-only. The Docker quickstart and documentation site live in `docs/`, and Kubernetes manifests are in `deploy/`.
 
@@ -29,7 +29,7 @@ Whenever new features or code changes affect user-facing behavior, architecture,
 
 - **README (`README.md`)**: Keep setup steps, feature descriptions, configuration examples, environment variables, and provider/model snippets accurate.
 - **Docs (`docs/`)**: Update the documentation site (`docs/index.html`, `docs/guide.html`, `docs/providers.html`, `docs/app.js`) and `docs/user-guide.md` whenever features, architecture, configuration keys, deployment flows, or provider options change.
-- **Models**: Keep both domain/configuration models (`src/reviewbuddy/domain/`, `src/reviewbuddy/config.py`) and LLM provider/model definitions, defaults, and examples (`src/reviewbuddy/infrastructure/agno.py`, `configuration.yaml`, `.env.example`, `README.md`, `docs/providers.html`, `docs/app.js`) synchronized with the code.
+- **Models**: Keep both domain/configuration models (`src/reviewbuddy/domain/`, `src/reviewbuddy/config.py`) and LLM provider/model definitions, defaults, and examples (`src/reviewbuddy/infrastructure/llm_models.py`, `src/reviewbuddy/infrastructure/schemas.py`, `configuration.yaml`, `.env.example`, `README.md`, `docs/providers.html`, `docs/app.js`) synchronized with the code.
 
 ## Commit & Pull Request Guidelines
 

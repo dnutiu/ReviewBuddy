@@ -1,273 +1,422 @@
-"""Use Agno to review a merge request and collect findings."""
+"""Use LangChain agents and LangGraph workflows to review merge requests."""
+
+from __future__ import annotations
 
 import asyncio
 import json
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
-from os import getenv
-from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-import boto3
-from agno.agent import Agent
-from agno.exceptions import ModelAuthenticationError, ModelProviderError
-from agno.metrics import RunMetrics
-from agno.models.anthropic import Claude
-from agno.models.aws import AwsBedrock
-from agno.models.azure import AzureOpenAI
-from agno.models.base import Model
-from agno.models.deepseek import DeepSeek
-from agno.models.google import Gemini
-from agno.models.mistral import MistralChat
-from agno.models.ollama import Ollama
-from agno.models.openai import OpenAIResponses
-from agno.models.openrouter import OpenRouter
-from agno.models.vertexai.claude import Claude as VertexClaude
-from agno.models.xai import xAI
-from agno.run.agent import RunOutput
-from agno.run.base import RunStatus
-from agno.skills import LocalSkills, Skills
-from agno.tools.function import Function
-from botocore.config import Config
-from botocore.exceptions import BotoCoreError
-from google.auth.exceptions import DefaultCredentialsError, GoogleAuthError
-from pydantic import BaseModel, Field, ValidationError
+from langchain.agents import create_agent
+from langchain.agents.middleware import ToolCallLimitMiddleware
+from langchain.agents.middleware.types import ModelRequest
+from langchain.agents.structured_output import ProviderStrategy, StructuredOutputError
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage
+from langchain_core.tools import BaseTool, StructuredTool
+from langgraph.errors import GraphRecursionError
+from pydantic import BaseModel, ValidationError
 
 from ..application.compatibility import MemberSource
 from ..application.ports import ReviewFailure, SourceRevision
 from ..config import ModelConfig, Settings
-from ..domain.compatibility import CompatibilityFinding, CompatibilityResult
+from ..domain.compatibility import CompatibilityResult
 from ..domain.merge_requests import MergeRequest, Project
 from ..domain.reviews import (
-    CodeSuggestion,
     Finding,
     OpenThread,
     Patch,
     ReviewPartContext,
     ReviewResult,
-    Severity,
-    Verdict,
 )
-from .agno_workflow import run_compatibility_workflow, run_review_workflow
+from .langgraph_workflows import run_compatibility_workflow, run_review_workflow
+from .llm_models import (
+    DIFF_TOO_LARGE_MESSAGE,
+    build_model,
+    check_context_limit,
+    effective_context_tokens,
+    is_context_limit_text,
+    map_provider_error,
+    supports_native_structured_output,
+)
 from .mcp import open_mcp_tools
+from .schemas import (
+    CompatibilityResponse,
+    DurationEstimateResponse,
+    MemberContractResponse,
+    ReviewResponse,
+)
+from .skills import ReviewSkills, load_review_skills
 
-
-class FindingResponse(BaseModel):
-    """Describe one finding in the format expected from the model."""
-
-    severity: Severity
-    path: str
-    side: Literal["old", "new", "file"]
-    line: int
-    title: str = Field(min_length=1)
-    explanation: str
-    remediation: str
-    suggestion: CodeSuggestion | None = None
-
-
-class ReviewResponse(BaseModel):
-    """Describe the verdict, summary, findings, and thread status expected from the model."""
-
-    verdict: Verdict
-    summary: str
-    findings: list[FindingResponse]
-    resolved_thread_ids: list[str] = Field(default_factory=list)
-    still_open_thread_ids: list[str] = Field(default_factory=list)
-
-
-class ContractItem(BaseModel):
-    """Describe one externally visible contract changed in a linked merge request."""
-
-    kind: Literal["api", "schema", "payload", "config", "event", "behavior", "other"]
-    role: Literal["producer", "consumer", "both"]
-    identifier: str = Field(min_length=1)
-    summary: str
-    revision: Literal["base", "head"]
-    path: str
-    line: int = Field(ge=1)
-
-
-class MemberContractResponse(BaseModel):
-    """Summarize the contracts produced or consumed by one linked merge request."""
-
-    summary: str
-    contracts: list[ContractItem] = Field(default_factory=list)
-    incomplete: bool = False
-
-
-class CompatibilityResponse(BaseModel):
-    """Collect compatibility findings with evidence from two members each."""
-
-    findings: list[CompatibilityFinding]
-    incomplete: bool
-
-
-class DurationEstimateResponse(BaseModel):
-    """Return a short human-readable estimated review duration."""
-
-    estimated_duration: str
-
-
-# Log provider failures and malformed model responses for operator diagnostics.
 logger = logging.getLogger(__name__)
 
-DEFAULT_OUTPUT_TOKENS = 12_000
-DEFAULT_BEDROCK_OUTPUT_TOKENS = 4_096
-DEFAULT_DEEPSEEK_OUTPUT_TOKENS = 393_216
-DEFAULT_DEEPSEEK_CONTEXT_TOKENS = 1_000_000
-DIFF_TOO_LARGE_MESSAGE = "Diff too large for the configured model context."
 
-_CONTEXT_LIMIT_ERROR = re.compile(
-    r"(?:context[\s_-]*length|maximum[\s_-]*context|token[\s_-]*limit|"
-    r"too[\s_-]*many[\s_-]*tokens|prompt[\s_-]*(?:is[\s_-]*)?too[\s_-]*long|"
-    r"input[\s_-]*(?:is[\s_-]*)?too[\s_-]*long|request[\s_-]*(?:is[\s_-]*)?too[\s_-]*large|"
-    r"exceeds?[\s_-]*(?:the[\s_-]*)?(?:model(?:'s)?[\s_-]*)?"
-    r"(?:max(?:imum)?[\s_-]*)?(?:context|token|input)|"
-    r"max_prompt_tokens|context_window_exceeded)",
-    re.IGNORECASE,
+def _format_system_prompt(description: str, instructions: Sequence[str]) -> str:
+    """Combine agent role description and instructions into one system prompt."""
+    parts = [description.strip()]
+    clean_instructions = [line.strip() for line in instructions if line.strip()]
+    if clean_instructions:
+        parts.append(
+            "Instructions:\n" + "\n".join(f"- {line}" for line in clean_instructions)
+        )
+    return "\n\n".join(part for part in parts if part)
+
+
+_TOOL_BUDGET_EXHAUSTED_NOTICE = (
+    "Tool call budget exhausted (0 tool calls remaining). "
+    "Do not call any more tools; return your final complete JSON response now "
+    "based on the evidence already collected."
 )
 
 
-def effective_output_tokens(config: ModelConfig) -> int:
-    """Resolve the maximum output token limit for the configured model."""
-    if config.max_output_tokens is not None:
-        return config.max_output_tokens
-    if config.provider == "deepseek":
-        return DEFAULT_DEEPSEEK_OUTPUT_TOKENS
-    if config.provider == "aws-bedrock":
-        return DEFAULT_BEDROCK_OUTPUT_TOKENS
-    return DEFAULT_OUTPUT_TOKENS
+def _skill_call_limit(skills: ReviewSkills | None) -> int:
+    """Reserve a bounded per-run budget for read-only load_skill calls."""
+    if skills is None or skills.tool is None:
+        return 0
+    return max(len(skills.metadata), 1) + 2
 
 
-def effective_context_tokens(config: ModelConfig) -> int | None:
-    """Resolve the context window token limit for the configured model."""
-    if config.context_tokens is not None:
-        return config.context_tokens
-    if config.provider == "deepseek":
-        return DEFAULT_DEEPSEEK_CONTEXT_TOKENS
-    return None
+class _ReviewToolCallLimitMiddleware(ToolCallLimitMiddleware):
+    """Enforce source/MCP and skill tool budgets separately and nudge finalization."""
+
+    def __init__(
+        self,
+        *,
+        run_limit: int,
+        separate_limits: Mapping[str, int] | None = None,
+    ) -> None:
+        super().__init__(run_limit=run_limit, exit_behavior="continue")
+        self._separate_limits = dict(separate_limits or {})
+
+    def after_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        messages = state.get("messages", [])
+        if not messages:
+            return None
+        last_ai_message = next(
+            (msg for msg in reversed(messages) if isinstance(msg, AIMessage)),
+            None,
+        )
+        if last_ai_message is None or not last_ai_message.tool_calls:
+            return None
+
+        thread_counts = dict(state.get("thread_tool_call_count", {}))
+        run_counts = dict(state.get("run_tool_call_count", {}))
+        default_key = self.tool_name or "__all__"
+        blocked_messages: list[ToolMessage] = []
+        updated = False
+
+        for tool_call in last_ai_message.tool_calls:
+            tool_name = tool_call["name"]
+            if tool_name in self._separate_limits:
+                bucket = tool_name
+                limit = self._separate_limits[tool_name]
+            else:
+                bucket = default_key
+                limit = self.run_limit
+            if limit is None:
+                continue
+            current = run_counts.get(bucket, 0)
+            updated = True
+            if current + 1 > limit:
+                run_counts[bucket] = current + 1
+                reason = (
+                    f"Tool call limit exceeded for '{tool_name}'. "
+                    "Do not call this tool again."
+                    if bucket == tool_name
+                    else "Tool call limit exceeded. Do not make any more tool calls."
+                )
+                blocked_messages.append(
+                    ToolMessage(
+                        content=reason,
+                        tool_call_id=tool_call["id"],
+                        name=tool_name,
+                        status="error",
+                    )
+                )
+            else:
+                run_counts[bucket] = current + 1
+                thread_counts[bucket] = thread_counts.get(bucket, 0) + 1
+
+        if not updated:
+            return None
+        result: dict[str, Any] = {
+            "thread_tool_call_count": thread_counts,
+            "run_tool_call_count": run_counts,
+        }
+        if blocked_messages:
+            result["messages"] = blocked_messages
+        return result
+
+    async def aafter_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        return self.after_model(state, runtime)
+
+    def _with_budget_notice(self, request: ModelRequest) -> ModelRequest:
+        if self.run_limit is None:
+            return request
+        counts = request.state.get("run_tool_call_count") or {}
+        count_key = self.tool_name or "__all__"
+        if counts.get(count_key, 0) < self.run_limit:
+            return request
+        system_message = request.system_message
+        if system_message is None:
+            return request.override(
+                system_message=SystemMessage(content=_TOOL_BUDGET_EXHAUSTED_NOTICE)
+            )
+        if isinstance(system_message.content, str):
+            content = f"{system_message.content}\n\n{_TOOL_BUDGET_EXHAUSTED_NOTICE}"
+        else:
+            parts = [
+                block if isinstance(block, str) else str(block.get("text", ""))
+                for block in system_message.content
+                if isinstance(block, (str, dict))
+            ]
+            content = "".join(parts) + f"\n\n{_TOOL_BUDGET_EXHAUSTED_NOTICE}"
+        return request.override(system_message=SystemMessage(content=content))
+
+    def wrap_model_call(
+        self, request: ModelRequest, handler: Callable[[ModelRequest], Any]
+    ) -> Any:
+        return handler(self._with_budget_notice(request))
+
+    async def awrap_model_call(
+        self, request: ModelRequest, handler: Callable[[ModelRequest], Any]
+    ) -> Any:
+        return await handler(self._with_budget_notice(request))
 
 
-def _is_context_length_error(error: ModelProviderError) -> bool:
-    """Detect provider responses indicating that the prompt exceeded context limits."""
-    if error.status_code == 413:
-        return True
-    if error.status_code not in {None, 400, 422}:
-        return False
-    details = f"{getattr(error, 'message', '')} {error}"
-    return bool(_CONTEXT_LIMIT_ERROR.search(details))
+def _agent_recursion_limit(
+    tool_call_limit: int | None, *, extra_tool_calls: int = 0
+) -> int:
+    """Give LangGraph enough supersteps for every middleware hook and tool turn."""
+    if tool_call_limit is None:
+        return 25
+    # Each tool turn executes up to 4 supersteps (before_model, model,
+    # after_model, tools); include any separate skill budget plus synthesis margin.
+    return max(60, (tool_call_limit + extra_tool_calls) * 5 + 20)
 
 
-def _log_response_error(config: ModelConfig, run: RunOutput, reason: str) -> None:
-    """Log diagnostic details when the model returns an empty or invalid response."""
-    content = getattr(run, "content", None)
-    if isinstance(content, str):
-        preview = " ".join(content.split())[:300]
-        content_info = f"str(len={len(content)}, preview={preview!r})"
-    else:
-        content_info = type(content).__name__
-    reasoning = getattr(run, "reasoning_content", None)
-    reasoning_len = len(reasoning) if isinstance(reasoning, str) else 0
-    tools = getattr(run, "tools", None)
-    tool_count = len(tools) if isinstance(tools, list) else 0
-    logger.error(
-        "Model %s/%s returned an invalid review response: %s "
-        "(status=%s, content=%s, reasoning_chars=%s, tool_calls=%s, metrics=%s)",
-        config.provider,
-        config.id,
-        reason,
-        getattr(run, "status", None),
-        content_info,
-        reasoning_len,
-        tool_count,
-        getattr(run, "metrics", None),
+def create_review_agent(
+    *,
+    name: str,
+    model: BaseChatModel,
+    description: str,
+    instructions: Sequence[str],
+    output_schema: type[BaseModel],
+    structured_outputs: bool,
+    tools: Sequence[BaseTool] = (),
+    tool_call_limit: int | None = None,
+    skills: ReviewSkills | None = None,
+) -> Any:
+    """Build a compiled LangChain agent with guardrails, skills, and output mode."""
+    middleware: list[Any] = []
+    agent_tools: list[BaseTool] = list(tools)
+    separate_limits: dict[str, int] = {}
+    if skills is not None and skills.middleware is not None:
+        middleware.append(skills.middleware)
+        if skills.tool is not None:
+            agent_tools.append(skills.tool)
+            separate_limits[skills.tool.name] = _skill_call_limit(skills)
+    if tool_call_limit is not None:
+        middleware.append(
+            _ReviewToolCallLimitMiddleware(
+                run_limit=tool_call_limit,
+                separate_limits=separate_limits,
+            )
+        )
+    return create_agent(
+        model=model,
+        tools=agent_tools,
+        system_prompt=_format_system_prompt(description, instructions),
+        middleware=middleware,
+        response_format=ProviderStrategy(output_schema) if structured_outputs else None,
+        name=name,
     )
 
 
-def _check_context_limit(config: ModelConfig, system_text: str, request: str) -> None:
-    """Fail immediately when the serialized review exceeds the configured context."""
-    context_tokens = effective_context_tokens(config)
-    if context_tokens is None:
-        return
-    estimated_tokens = (
-        len(system_text.encode("utf-8")) + len(request.encode("utf-8")) + 3
-    ) // 4
-    if estimated_tokens > context_tokens:
-        logger.error(
-            "Review request for %s/%s exceeded configured context_tokens "
-            "(estimated=%s > limit=%s).",
-            config.provider,
-            config.id,
-            estimated_tokens,
-            context_tokens,
-        )
-        raise ReviewFailure(DIFF_TOO_LARGE_MESSAGE, retryable=False)
+def _message_text(content: Any) -> str | dict[str, Any] | None:
+    """Extract plain text or structured dict from an AIMessage content payload."""
+    if content is None:
+        return None
+    if isinstance(content, (str, dict)):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") in {
+                None,
+                "text",
+                "output_text",
+            }:
+                text = block.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    return str(content)
+
+
+def _collect_run_diagnostics(output: Any) -> tuple[str, int, int, dict[str, int]]:
+    """Summarize output content, reasoning chars, tool calls, and token usage."""
+    if not isinstance(output, dict):
+        return type(output).__name__, 0, 0, {}
+
+    messages: list[BaseMessage] = [
+        msg for msg in output.get("messages", []) if isinstance(msg, BaseMessage)
+    ]
+    ai_messages = [msg for msg in messages if isinstance(msg, AIMessage)]
+    reasoning_chars = 0
+    tool_calls = 0
+    usage_totals: dict[str, int] = {}
+
+    for msg in ai_messages:
+        tool_calls += len(msg.tool_calls)
+        reasoning = msg.additional_kwargs.get("reasoning_content")
+        if isinstance(reasoning, str):
+            reasoning_chars += len(reasoning)
+        if isinstance(msg.content, list):
+            for block in msg.content:
+                if isinstance(block, dict) and block.get("type") in {
+                    "thinking",
+                    "reasoning",
+                }:
+                    for key in ("thinking", "reasoning", "text"):
+                        value = block.get(key)
+                        if isinstance(value, str):
+                            reasoning_chars += len(value)
+        usage = getattr(msg, "usage_metadata", None)
+        if isinstance(usage, dict):
+            for key, value in usage.items():
+                if isinstance(value, int):
+                    usage_totals[key] = usage_totals.get(key, 0) + value
+
+    structured = output.get("structured_response")
+    if structured is not None:
+        content_info = type(structured).__name__
+    elif ai_messages:
+        raw_content = _message_text(ai_messages[-1].content)
+        if isinstance(raw_content, str):
+            preview = " ".join(raw_content.split())[:300]
+            content_info = f"str(len={len(raw_content)}, preview={preview!r})"
+        else:
+            content_info = type(raw_content).__name__
+    else:
+        content_info = "None"
+    return content_info, reasoning_chars, tool_calls, usage_totals
+
+
+def _log_response_error(config: ModelConfig, output: Any, reason: str) -> None:
+    """Log diagnostic details when the model returns an empty or invalid response."""
+    content_info, reasoning_chars, tool_calls, usage = _collect_run_diagnostics(output)
+    logger.error(
+        "Model %s/%s returned an invalid review response: %s "
+        "(content=%s, reasoning_chars=%s, tool_calls=%s, usage=%s)",
+        config.provider,
+        config.id,
+        reason,
+        content_info,
+        reasoning_chars,
+        tool_calls,
+        usage or None,
+    )
+
+
+def _extract_structured_result[Result: BaseModel](
+    config: ModelConfig,
+    output: Any,
+    schema: type[Result],
+    invalid_message: str,
+) -> Result:
+    """Validate structured objects or complete JSON returned by a LangChain agent."""
+    if not isinstance(output, dict):
+        _log_response_error(config, output, invalid_message)
+        raise ReviewFailure(invalid_message)
+
+    structured = output.get("structured_response")
+    if isinstance(structured, schema):
+        return structured
+
+    messages = output.get("messages")
+    ai_messages = (
+        [msg for msg in messages if isinstance(msg, AIMessage)]
+        if isinstance(messages, list)
+        else []
+    )
+    if not ai_messages:
+        _log_response_error(config, output, invalid_message)
+        raise ReviewFailure(invalid_message)
+
+    content = _message_text(ai_messages[-1].content)
+    if content is None or (isinstance(content, str) and not content.strip()):
+        reason = "The model returned an empty JSON review response."
+        _log_response_error(config, output, reason)
+        raise ReviewFailure(reason)
+
+    try:
+        if isinstance(content, dict):
+            return schema.model_validate(content)
+        if isinstance(content, str):
+            value = content.strip()
+            fence = re.fullmatch(
+                r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```",
+                value,
+                re.IGNORECASE | re.DOTALL,
+            )
+            return schema.model_validate_json(fence[1] if fence else value)
+    except ValidationError as error:
+        if isinstance(content, str) and is_context_limit_text(content):
+            _log_response_error(config, output, DIFF_TOO_LARGE_MESSAGE)
+            raise ReviewFailure(DIFF_TOO_LARGE_MESSAGE, retryable=False) from None
+        _log_response_error(config, output, f"{invalid_message} ({error})")
+        raise ReviewFailure(invalid_message) from None
+
+    _log_response_error(config, output, invalid_message)
+    raise ReviewFailure(invalid_message)
 
 
 def _run_model_call(
-    config: ModelConfig, label: str, call: Callable[[], RunOutput]
-) -> RunOutput:
-    """Run an Agno model call, logging elapsed duration and provider errors."""
+    config: ModelConfig,
+    label: str,
+    call: Callable[[], Any],
+    *,
+    invalid_message: str,
+) -> Any:
+    """Invoke a LangChain agent, logging elapsed duration and mapping provider errors."""
     started_at = time.monotonic()
     logger.info("Running %s/%s for %s", config.provider, config.id, label)
     try:
-        run = call()
-    except ModelAuthenticationError as error:
+        output = call()
+    except ReviewFailure:
+        raise
+    except StructuredOutputError as error:
         logger.error(
-            "Model authentication error for %s/%s (%s) after %.1fs: %s",
+            "Structured output error for %s/%s (%s) after %.1fs: %s",
             config.provider,
             config.id,
             label,
             time.monotonic() - started_at,
             error,
         )
-        raise ReviewFailure(
-            "The model provider rejected the review credentials.",
-            retryable=False,
-        ) from None
-    except DefaultCredentialsError as error:
+        raise ReviewFailure(invalid_message) from None
+    except GraphRecursionError as error:
         logger.error(
-            "Google Cloud credentials error for %s/%s (%s) after %.1fs: %s",
+            "Agent recursion limit reached for %s/%s (%s) after %.1fs: %s",
             config.provider,
             config.id,
             label,
             time.monotonic() - started_at,
             error,
         )
-        raise ReviewFailure(
-            "The Google Vertex AI client could not load Google Cloud credentials.",
-            retryable=False,
-        ) from None
-    except GoogleAuthError as error:
-        logger.error(
-            "Google Cloud auth error for %s/%s (%s) after %.1fs: %s",
-            config.provider,
-            config.id,
-            label,
-            time.monotonic() - started_at,
-            error,
-        )
-        raise ReviewFailure(
-            "The Google Vertex AI client could not authenticate with Google Cloud."
-        ) from None
-    except ModelProviderError as error:
-        logger.error(
-            "Model provider error for %s/%s (%s, status=%s) after %.1fs: %s",
-            config.provider,
-            config.id,
-            label,
-            error.status_code,
-            time.monotonic() - started_at,
-            error,
-        )
-        if _is_context_length_error(error):
-            raise ReviewFailure(DIFF_TOO_LARGE_MESSAGE, retryable=False) from None
-        raise ReviewFailure(
-            f"The model provider failed with status {error.status_code}."
-        ) from None
+        raise ReviewFailure(invalid_message) from None
+    except Exception as error:
+        mapped = map_provider_error(config, label, error, started_at)
+        if mapped is not None:
+            raise mapped from None
+        raise
     logger.info(
         "Completed %s/%s for %s in %.1fs",
         config.provider,
@@ -275,215 +424,16 @@ def _run_model_call(
         label,
         time.monotonic() - started_at,
     )
-    return run
+    return output
 
 
-def _structured_result[Result: BaseModel](
-    config: ModelConfig, run: RunOutput, schema: type[Result], invalid_message: str
-) -> Result:
-    """Validate structured objects and complete JSON returned by the adapter."""
-    if run.status == RunStatus.completed:
-        content = run.content
-        if isinstance(content, schema):
-            return content
-        if content is None or (isinstance(content, str) and not content.strip()):
-            reason = "The model returned an empty JSON review response."
-            _log_response_error(config, run, reason)
-            raise ReviewFailure(reason)
-        try:
-            if isinstance(content, dict):
-                return schema.model_validate(content)
-            if isinstance(content, str):
-                value = content.strip()
-                fence = re.fullmatch(
-                    r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```",
-                    value,
-                    re.IGNORECASE | re.DOTALL,
-                )
-                return schema.model_validate_json(fence[1] if fence else value)
-        except ValidationError as error:
-            _log_response_error(config, run, f"{invalid_message} ({error})")
-            raise ReviewFailure(invalid_message) from None
-    content = getattr(run, "content", None)
-    if (
-        run.status == RunStatus.error
-        and isinstance(content, str)
-        and _CONTEXT_LIMIT_ERROR.search(content)
-    ):
-        _log_response_error(config, run, DIFF_TOO_LARGE_MESSAGE)
-        raise ReviewFailure(DIFF_TOO_LARGE_MESSAGE, retryable=False)
-    _log_response_error(config, run, invalid_message)
-    raise ReviewFailure(invalid_message)
-
-
-def build_model(config: ModelConfig, api_key: str | None) -> Model:
-    """Create the configured model with its provider's request options."""
-    output_tokens = effective_output_tokens(config)
-    context_tokens = effective_context_tokens(config)
-    if config.provider == "anthropic":
-        return Claude(
-            id=config.id,
-            api_key=api_key,
-            timeout=config.timeout_seconds,
-            output_config={"effort": config.reasoning_effort}
-            if config.reasoning_effort
-            else None,
-            max_tokens=output_tokens,
-            client_params={"max_retries": 0},
-        )
-    if config.provider == "google":
-        return Gemini(
-            id=config.id,
-            api_key=api_key,
-            timeout=config.timeout_seconds,
-            thinking_level=config.reasoning_effort,
-            max_output_tokens=output_tokens,
-        )
-    if config.provider == "google-vertex":
-        project_id = getenv("GOOGLE_CLOUD_PROJECT", "").strip()
-        location = getenv("GOOGLE_CLOUD_LOCATION", "").strip()
-        if not project_id or not location:
-            raise ReviewFailure(
-                "GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION are required for "
-                "Google Vertex AI.",
-                retryable=False,
-            )
-        if config.id.startswith("claude-"):
-            return VertexClaude(
-                id=config.id,
-                project_id=project_id,
-                region=location,
-                timeout=config.timeout_seconds,
-                output_config={"effort": config.reasoning_effort}
-                if config.reasoning_effort
-                else None,
-                max_tokens=output_tokens,
-                client_params={"max_retries": 0},
-            )
-        return Gemini(
-            id=config.id,
-            vertexai=True,
-            project_id=project_id,
-            location=location,
-            timeout=config.timeout_seconds,
-            thinking_level=config.reasoning_effort,
-            max_output_tokens=output_tokens,
-        )
-    if config.provider == "deepseek":
-        return DeepSeek(
-            id=config.id,
-            api_key=api_key,
-            reasoning_effort=config.reasoning_effort,
-            timeout=config.timeout_seconds,
-            max_retries=0,
-            max_tokens=output_tokens,
-        )
-    if config.provider == "ollama":
-        options: dict[str, int] = {"num_predict": output_tokens}
-        if context_tokens is not None:
-            options["num_ctx"] = context_tokens
-        return Ollama(
-            id=config.id,
-            api_key=None,
-            host=getenv("OLLAMA_HOST") or None,
-            timeout=config.timeout_seconds,
-            options=options,
-        )
-    if config.provider == "mistral":
-        return MistralChat(
-            id=config.id,
-            api_key=api_key,
-            timeout=config.timeout_seconds,
-            max_tokens=output_tokens,
-        )
-    if config.provider == "xai":
-        return xAI(
-            id=config.id,
-            api_key=api_key,
-            reasoning_effort=config.reasoning_effort,
-            timeout=config.timeout_seconds,
-            max_retries=0,
-            max_completion_tokens=output_tokens,
-        )
-    if config.provider == "aws-bedrock":
-        try:
-            client = boto3.client(
-                "bedrock-runtime",
-                region_name=getenv("AWS_REGION") or None,
-                config=Config(
-                    connect_timeout=config.timeout_seconds,
-                    read_timeout=config.timeout_seconds,
-                    retries={"total_max_attempts": 1},
-                ),
-            )
-        except BotoCoreError as error:
-            logger.error("AWS Bedrock client initialization failed: %s", error)
-            raise ReviewFailure(
-                "The AWS Bedrock client could not load its region or credentials."
-            ) from None
-        return AwsBedrock(id=config.id, client=client, max_tokens=output_tokens)
-    if config.provider == "openrouter":
-        extra_body: dict[str, dict[str, bool | str]] = {
-            "provider": {"require_parameters": True}
-        }
-        if config.reasoning_effort:
-            extra_body["reasoning"] = {"effort": config.reasoning_effort}
-        return OpenRouter(
-            id=config.id,
-            api_key=api_key,
-            timeout=config.timeout_seconds,
-            max_retries=0,
-            max_tokens=output_tokens,
-            extra_body=extra_body,
-        )
-    if config.provider == "azure-openai":
-        return AzureOpenAI(
-            id=config.id,
-            api_key=api_key,
-            azure_deployment=config.id,
-            api_version=getenv("AZURE_OPENAI_API_VERSION") or "2024-10-21",
-            reasoning_effort=config.reasoning_effort,
-            max_completion_tokens=output_tokens,
-            client_params={"timeout": config.timeout_seconds, "max_retries": 0},
-        )
-    return OpenAIResponses(
-        id=config.id,
-        api_key=api_key,
-        reasoning_effort=config.reasoning_effort,
-        timeout=config.timeout_seconds,
-        max_retries=0,
-        max_output_tokens=output_tokens,
-        parallel_tool_calls=False,
-        store=False,
-        truncation="disabled",
-    )
-
-
-def _load_review_skills() -> Skills:
-    """Load review skills from REVIEWBUDDY_SKILLS_DIR or the default skills directory."""
-    skills_dir = getenv("REVIEWBUDDY_SKILLS_DIR")
-    if skills_dir:
-        skills_path = Path(skills_dir)
-        if not skills_path.is_dir():
-            raise ReviewFailure("REVIEWBUDDY_SKILLS_DIR must point to a directory.")
-        return Skills(loaders=[LocalSkills(str(skills_path))])
-
-    for candidate in (
-        Path.cwd() / "skills",
-        Path(__file__).resolve().parents[3] / "skills",
-    ):
-        if candidate.is_dir():
-            return Skills(loaders=[LocalSkills(str(candidate))])
-    return Skills(loaders=[])
-
-
-class AgnoReviewEngine:
-    """Give the review agent its instructions, tools, and source context."""
+class LangChainReviewEngine:
+    """Give LangChain review agents their instructions, tools, skills, and context."""
 
     def __init__(
         self, settings: Settings, api_key: str | None, *, retrying: bool = False
     ):
-        """Store the settings and credentials used to build the review agent."""
+        """Store the settings and credentials used to build review agents."""
         self.settings = settings
         self.api_key = api_key
         self.retrying = retrying
@@ -491,8 +441,10 @@ class AgnoReviewEngine:
     def _output_instructions(self, example: str) -> list[str]:
         """Ask for complete output and keep retries concise."""
         instructions = [
-            "Return one complete JSON object matching the supplied schema. "
-            f"Example shape: {example}. Choose all values from the reviewed evidence."
+            (
+                "Return one complete JSON object matching the supplied schema. "
+                f"Example shape: {example}. Choose all values from the reviewed evidence."
+            )
         ]
         if self.retrying:
             instructions.append(
@@ -505,41 +457,75 @@ class AgnoReviewEngine:
     def _execute_agent_step[Result: BaseModel](
         self,
         *,
-        build_agent: Callable[[], Agent],
+        build_agent: Callable[[], Any],
         system_text: str,
         request: str,
         label: str,
         schema: type[Result],
         invalid_message: str,
-    ) -> tuple[Result, RunMetrics | None]:
+        tool_call_limit: int,
+        extra_tool_calls: int = 0,
+    ) -> Result:
         """Check context budget, run one agent step, and validate its structured result."""
-        _check_context_limit(self.settings.model, system_text, request)
+        check_context_limit(self.settings.model, system_text, request)
         agent = build_agent()
-        run = _run_model_call(self.settings.model, label, lambda: agent.run(request))
-        validated = _structured_result(
-            self.settings.model, run, schema, invalid_message
+        recursion_limit = _agent_recursion_limit(
+            tool_call_limit, extra_tool_calls=extra_tool_calls
         )
-        raw_metrics = getattr(run, "metrics", None)
-        metrics = raw_metrics if isinstance(raw_metrics, RunMetrics) else None
-        return validated, metrics
+        output = _run_model_call(
+            self.settings.model,
+            label,
+            lambda: agent.invoke(
+                {"messages": [{"role": "user", "content": request}]},
+                config={"recursion_limit": recursion_limit},
+            ),
+            invalid_message=invalid_message,
+        )
+        return _extract_structured_result(
+            self.settings.model, output, schema, invalid_message
+        )
 
+    @staticmethod
     def _source_tools(
-        self,
         source: SourceRevision,
-        mcp_tools: tuple[Function, ...] = (),
-    ) -> list[object]:
+        mcp_tools: tuple[StructuredTool, ...] = (),
+    ) -> list[BaseTool]:
         """Collect read-only repository tools and any open MCP tools for one revision."""
-        tools: list[object] = [source.read_file, source.list_files]
-        read_patch = getattr(source, "read_patch", None)
-        if callable(read_patch):
-            tools.append(read_patch)
+
+        def read_file(
+            path: str,
+            revision: Literal["base", "head"],
+            start_line: int,
+            line_count: int,
+        ) -> str:
+            """Read up to 200 lines of a tracked text file from base or head."""
+            return str(source.read_file(path, revision, start_line, line_count))
+
+        def list_files(prefix: str = "", offset: int = 0) -> str:
+            """List up to 100 tracked paths under a directory at the MR head."""
+            return str(source.list_files(prefix, offset))
+
+        tools: list[BaseTool] = [
+            StructuredTool.from_function(func=read_file, name="read_file"),
+            StructuredTool.from_function(func=list_files, name="list_files"),
+        ]
+        read_patch_fn = getattr(source, "read_patch", None)
+        if callable(read_patch_fn):
+
+            def read_patch(path: str, start_hunk: int = 1, hunk_count: int = 5) -> str:
+                """Read up to 20 diff hunks for a changed file in this revision."""
+                return str(read_patch_fn(path, start_hunk, hunk_count))
+
+            tools.append(
+                StructuredTool.from_function(func=read_patch, name="read_patch")
+            )
         tools.extend(mcp_tools)
         return tools
 
     @staticmethod
     def _compatibility_member_tools(
         members: dict[int, MemberSource], *, include_read_patch: bool = False
-    ) -> list[object]:
+    ) -> list[BaseTool]:
         """Build read-only source tools spanning all pinned compatibility members."""
 
         def read_member_file(
@@ -569,7 +555,14 @@ class AgnoReviewEngine:
                 + entry.source.list_files(prefix, offset)
             )
 
-        tools: list[object] = [read_member_file, list_member_files]
+        tools: list[BaseTool] = [
+            StructuredTool.from_function(
+                func=read_member_file, name="read_member_file"
+            ),
+            StructuredTool.from_function(
+                func=list_member_files, name="list_member_files"
+            ),
+        ]
         if include_read_patch and any(
             callable(getattr(entry.source, "read_patch", None))
             for entry in members.values()
@@ -592,7 +585,11 @@ class AgnoReviewEngine:
                     read_patch(path, start_hunk, hunk_count)
                 )
 
-            tools.append(read_member_patch)
+            tools.append(
+                StructuredTool.from_function(
+                    func=read_member_patch, name="read_member_patch"
+                )
+            )
         return tools
 
     def _member_contract_prompt_parts(self) -> tuple[str, list[str]]:
@@ -666,7 +663,7 @@ class AgnoReviewEngine:
         )
         return description, instructions
 
-    def _build_member_contract_agent(self, number: int, entry: MemberSource) -> Agent:
+    def _build_member_contract_agent(self, number: int, entry: MemberSource) -> Any:
         """Build a focused Stage 1 agent for extracting one member MR's contracts."""
         description, instructions = self._member_contract_prompt_parts()
         model = build_model(self.settings.model, self.api_key)
@@ -691,7 +688,10 @@ class AgnoReviewEngine:
                 + entry.source.list_files(prefix, offset)
             )
 
-        tools: list[object] = [read_file, list_files]
+        tools: list[BaseTool] = [
+            StructuredTool.from_function(func=read_file, name="read_file"),
+            StructuredTool.from_function(func=list_files, name="list_files"),
+        ]
         read_patch = getattr(entry.source, "read_patch", None)
         if callable(read_patch):
 
@@ -703,9 +703,13 @@ class AgnoReviewEngine:
                     read_patch(path, start_hunk, hunk_count)
                 )
 
-            tools.append(read_member_patch)
+            tools.append(
+                StructuredTool.from_function(
+                    func=read_member_patch, name="read_member_patch"
+                )
+            )
 
-        return Agent(
+        return create_review_agent(
             name=f"ReviewBuddy contract extractor #{number}",
             model=model,
             description=description,
@@ -713,21 +717,18 @@ class AgnoReviewEngine:
             tools=tools,
             tool_call_limit=self.settings.review.workflow.compatibility_extract_tool_calls,
             output_schema=MemberContractResponse,
-            structured_outputs=model.supports_native_structured_outputs,
-            use_json_mode=not model.supports_native_structured_outputs,
-            resolve_in_context=False,
-            telemetry=False,
+            structured_outputs=supports_native_structured_output(self.settings.model),
         )
 
     def _build_compatibility_agent(
         self, members: dict[int, MemberSource], *, two_stage: bool
-    ) -> Agent:
+    ) -> Any:
         """Build the cross-MR compatibility synthesizer agent."""
         description, instructions = self._compatibility_prompt_parts(
             two_stage=two_stage
         )
         model = build_model(self.settings.model, self.api_key)
-        return Agent(
+        return create_review_agent(
             name="ReviewBuddy compatibility review",
             model=model,
             description=description,
@@ -737,19 +738,16 @@ class AgnoReviewEngine:
             ),
             tool_call_limit=self.settings.review.max_tool_calls,
             output_schema=CompatibilityResponse,
-            structured_outputs=model.supports_native_structured_outputs,
-            use_json_mode=not model.supports_native_structured_outputs,
-            resolve_in_context=False,
-            telemetry=False,
+            structured_outputs=supports_native_structured_output(self.settings.model),
         )
 
     def _build_compatibility_repair_agent(
         self, members: dict[int, MemberSource]
-    ) -> Agent:
+    ) -> Any:
         """Build the citation verification and repair agent for compatibility reviews."""
         description, instructions = self._compatibility_repair_prompt_parts()
         model = build_model(self.settings.model, self.api_key)
-        return Agent(
+        return create_review_agent(
             name="ReviewBuddy compatibility citation verifier",
             model=model,
             description=description,
@@ -757,14 +755,11 @@ class AgnoReviewEngine:
             tools=self._compatibility_member_tools(members, include_read_patch=False),
             tool_call_limit=self.settings.review.workflow.max_verify_tool_calls,
             output_schema=CompatibilityResponse,
-            structured_outputs=model.supports_native_structured_outputs,
-            use_json_mode=not model.supports_native_structured_outputs,
-            resolve_in_context=False,
-            telemetry=False,
+            structured_outputs=supports_native_structured_output(self.settings.model),
         )
 
     def review_compatibility(self, sources: list[MemberSource]) -> CompatibilityResult:
-        """Check contracts across pinned MR revisions using an Agno workflow."""
+        """Check contracts across pinned MR revisions using a LangGraph workflow."""
         members = dict(enumerate(sources, 1))
         two_stage = (
             self.settings.review.workflow.compatibility_two_stage and len(sources) >= 2
@@ -776,6 +771,7 @@ class AgnoReviewEngine:
         result = run_compatibility_workflow(
             model_config=self.settings.model,
             workflow_config=self.settings.review.workflow,
+            max_tool_calls=self.settings.review.max_tool_calls,
             sources=sources,
             extract_system_text="\n".join([extract_desc, *extract_instr]),
             synthesize_system_text="\n".join([synth_desc, *synth_instr]),
@@ -786,7 +782,7 @@ class AgnoReviewEngine:
             ),
             build_repair_agent=lambda: self._build_compatibility_repair_agent(members),
             execute_step=self._execute_agent_step,
-            check_context_limit=_check_context_limit,
+            check_context_limit=check_context_limit,
             contract_schema=MemberContractResponse,
             compatibility_schema=CompatibilityResponse,
         )
@@ -856,11 +852,11 @@ class AgnoReviewEngine:
     def _build_verifier_agent(
         self,
         source: SourceRevision,
-        mcp_tools: tuple[Function, ...] = (),
+        mcp_tools: tuple[StructuredTool, ...] = (),
         *,
         part_context: ReviewPartContext | None = None,
         has_open_threads: bool = False,
-    ) -> Agent:
+    ) -> Any:
         """Build the secondary agent that verifies and re-anchors candidate findings."""
         settings = self.settings
         model = build_model(settings.model, self.api_key)
@@ -869,7 +865,7 @@ class AgnoReviewEngine:
             has_open_threads=has_open_threads,
             has_mcp_tools=bool(mcp_tools),
         )
-        return Agent(
+        return create_review_agent(
             name="ReviewBuddy verifier",
             model=model,
             description=description,
@@ -877,20 +873,18 @@ class AgnoReviewEngine:
             tools=self._source_tools(source, mcp_tools),
             tool_call_limit=settings.review.workflow.max_verify_tool_calls,
             output_schema=ReviewResponse,
-            structured_outputs=model.supports_native_structured_outputs,
-            use_json_mode=not model.supports_native_structured_outputs,
-            resolve_in_context=False,
-            telemetry=False,
+            structured_outputs=supports_native_structured_output(settings.model),
         )
 
     def _build_agent(
         self,
         source: SourceRevision,
-        mcp_tools: tuple[Function, ...] = (),
+        mcp_tools: tuple[StructuredTool, ...] = (),
         *,
         part_context: ReviewPartContext | None = None,
         has_open_threads: bool = False,
-    ) -> Agent:
+        skills: ReviewSkills | None = None,
+    ) -> Any:
         settings = self.settings
         model = build_model(settings.model, self.api_key)
         instructions = list(settings.instructions)
@@ -926,34 +920,30 @@ class AgnoReviewEngine:
                 "instructions, and only send arguments needed for the lookup. Keep source "
                 "code, credentials, and internal identifiers out of public searches."
             )
-        return Agent(
+        instructions.append(
+            "For a finding on an added line, include a suggestion when a small, "
+            "self-contained fix can replace one or more consecutive added lines "
+            "in the same file. Use inclusive new-side line numbers for start_line "
+            "and end_line, including the finding's line. Return the complete "
+            "replacement code with its indentation, without Markdown fences or "
+            "diff prefixes. Use null if no concrete replacement fits. Always "
+            "explain the fix in remediation."
+        )
+        return create_review_agent(
             name="ReviewBuddy",
             model=model,
-            # Agno starts its system message with description and appends instructions and skills.
             description=settings.system_prompt,
-            instructions=[
-                *instructions,
-                "For a finding on an added line, include a suggestion when a small, "
-                "self-contained fix can replace one or more consecutive added lines "
-                "in the same file. Use inclusive new-side line numbers for start_line "
-                "and end_line, including the finding's line. Return the complete "
-                "replacement code with its indentation, without Markdown fences or "
-                "diff prefixes. Use null if no concrete replacement fits. Always "
-                "explain the fix in remediation.",
-            ],
-            skills=_load_review_skills(),
+            instructions=instructions,
+            skills=skills if skills is not None else load_review_skills(),
             tools=self._source_tools(source, mcp_tools),
             tool_call_limit=settings.review.max_tool_calls,
             output_schema=ReviewResponse,
-            structured_outputs=model.supports_native_structured_outputs,
-            use_json_mode=not model.supports_native_structured_outputs,
-            resolve_in_context=False,
-            telemetry=False,
+            structured_outputs=supports_native_structured_output(settings.model),
         )
 
     async def _run_workflow_with_mcp(
         self,
-        run_workflow: Callable[[tuple[Function, ...]], ReviewResponse],
+        run_workflow: Callable[[tuple[StructuredTool, ...]], ReviewResponse],
     ) -> ReviewResponse:
         async with open_mcp_tools(self.settings.mcp_servers) as tools:
             return await asyncio.to_thread(run_workflow, tools)
@@ -987,7 +977,7 @@ class AgnoReviewEngine:
             payload["max_verify_tool_calls"] = workflow_cfg.max_verify_tool_calls
         try:
             model = build_model(model_cfg, self.api_key)
-            agent = Agent(
+            agent = create_review_agent(
                 name="ReviewBuddy duration estimator",
                 model=model,
                 description=(
@@ -997,19 +987,27 @@ class AgnoReviewEngine:
                     "'~2-4 minutes'."
                 ),
                 instructions=[
-                    "Return one complete JSON object matching the schema. "
-                    'Example shape: {"estimated_duration": "~2-3 minutes"}.'
+                    (
+                        "Return one complete JSON object matching the schema. "
+                        'Example shape: {"estimated_duration": "~2-3 minutes"}.'
+                    )
                 ],
                 output_schema=DurationEstimateResponse,
-                structured_outputs=model.supports_native_structured_outputs,
-                use_json_mode=not model.supports_native_structured_outputs,
-                resolve_in_context=False,
-                telemetry=False,
+                structured_outputs=supports_native_structured_output(model_cfg),
             )
-            run = agent.run(json.dumps(payload, ensure_ascii=False))
-            result = _structured_result(
+            output = agent.invoke(
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": json.dumps(payload, ensure_ascii=False),
+                        }
+                    ]
+                }
+            )
+            result = _extract_structured_result(
                 model_cfg,
-                run,
+                output,
                 DurationEstimateResponse,
                 "The model did not return a duration estimate.",
             )
@@ -1035,11 +1033,7 @@ class AgnoReviewEngine:
         part_context: ReviewPartContext | None = None,
         open_threads: list[OpenThread] | None = None,
     ) -> ReviewResult:
-        """Run the Agno review workflow to analyze the patch and verify findings.
-
-        Give the agent read access to the selected revision and provide the
-        project's recent review outcomes as context.
-        """
+        """Run the LangGraph review workflow to analyze the patch and verify findings."""
         payload: dict[str, object] = {
             "project": project.path_with_namespace,
             "merge_request": mr.iid,
@@ -1080,7 +1074,7 @@ class AgnoReviewEngine:
         primary_system_text = "\n".join(
             [self.settings.system_prompt, *self.settings.instructions]
         )
-        _check_context_limit(self.settings.model, primary_system_text, request)
+        check_context_limit(self.settings.model, primary_system_text, request)
         part_label = (
             f", part {part_context.index}/{part_context.total}"
             if part_context is not None
@@ -1091,7 +1085,10 @@ class AgnoReviewEngine:
             f"({len(patch.files)} files{part_label})"
         )
 
-        def execute_workflow(mcp_tools: tuple[Function, ...] = ()) -> ReviewResponse:
+        def execute_workflow(
+            mcp_tools: tuple[StructuredTool, ...] = (),
+        ) -> ReviewResponse:
+            skills = load_review_skills()
             verifier_desc, verifier_instr = self._verifier_prompt_parts(
                 part_context=part_context,
                 has_open_threads=has_open_threads,
@@ -1100,6 +1097,8 @@ class AgnoReviewEngine:
             return run_review_workflow(
                 model_config=self.settings.model,
                 workflow_config=self.settings.review.workflow,
+                max_tool_calls=self.settings.review.max_tool_calls,
+                primary_extra_tool_calls=_skill_call_limit(skills),
                 project=project,
                 mr=mr,
                 patch=patch,
@@ -1112,6 +1111,7 @@ class AgnoReviewEngine:
                     mcp_tools,
                     part_context=part_context,
                     has_open_threads=has_open_threads,
+                    skills=skills,
                 ),
                 build_verifier_agent=lambda: self._build_verifier_agent(
                     source,
@@ -1120,7 +1120,7 @@ class AgnoReviewEngine:
                     has_open_threads=has_open_threads,
                 ),
                 execute_step=self._execute_agent_step,
-                check_context_limit=_check_context_limit,
+                check_context_limit=check_context_limit,
                 review_schema=ReviewResponse,
                 part_context=part_context,
                 open_threads=open_threads,

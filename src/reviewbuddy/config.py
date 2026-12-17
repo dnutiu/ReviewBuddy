@@ -96,7 +96,7 @@ class CompatibilityConfig(Options):
 
 
 class WorkflowConfig(Options):
-    """Configure Agno workflow stages for MR and compatibility reviews."""
+    """Configure LangGraph workflow stages for MR and compatibility reviews."""
 
     verify_findings: bool = True
     max_verify_tool_calls: int = Field(default=12, ge=1, le=60)

@@ -13,7 +13,7 @@
     } catch {}
   </script>
   <title>ReviewBuddy — Self-Hosted GitLab Merge Request Reviewer</title>
-  <meta name="description" content="Self-hosted GitLab merge request reviewer powered by Agno. Inspects diffs and source files safely, posts inline threads with Apply suggestion, and supports 11 model providers.">
+  <meta name="description" content="Self-hosted GitLab merge request reviewer powered by LangChain and LangGraph. Inspects diffs and source files safely, posts inline threads with Apply suggestion, and supports 11 model providers.">
   <link rel="icon" type="image/png" href="assets/reviewbuddy-logo.png">
   <link rel="stylesheet" href="styles.css">
   <script type="module" src="app.js"></script>
@@ -79,7 +79,7 @@
 
         <span class="eyebrow eyebrow-pill">
           <span class="eyebrow-dot" aria-hidden="true"></span>
-          Self-Hosted GitLab Reviewer · Powered by Agno
+          Self-Hosted GitLab Reviewer · Powered by LangChain &amp; LangGraph
         </span>
 
         <h1 id="main-content" class="display-title" tabindex="-1">
@@ -344,7 +344,7 @@
             <p>
               A single coordinator manages up to 10 concurrent worker processes (5 per project by default)
               while serializing jobs for the same MR. Failed reviews retry with exponential backoff up to
-              6 times, and <code>memory.sqlite3</code> gives Agno historical verdict context per project.
+              6 times, and <code>memory.sqlite3</code> gives the reviewer historical verdict context per project.
             </p>
           </article>
 
@@ -400,7 +400,7 @@
             <span class="step-num">3</span>
             <h3>Analyze &amp; Verify</h3>
             <p>
-              An Agno workflow loads skills from <code>skills/</code>, inspects callers and tests
+              A LangGraph workflow loads skills from <code>skills/</code> via DeepAgents, inspects callers and tests
               via read-only Git and MCP tools, and conditionally verifies and re-anchors candidate
               findings before publication.
             </p>
@@ -434,7 +434,7 @@
           <p class="eyebrow">Customizable Expertise</p>
           <h2 class="section-title">Five focused review skills out of the box.</h2>
           <p class="section-lead">
-            Every review loads structured Agno skills directly from <code>skills/</code> (or
+            Every review loads structured review skills through DeepAgents directly from <code>skills/</code> (or
             <code>REVIEWBUDDY_SKILLS_DIR</code>). Edit or remove any default skill, or add your own
             team guidelines in the same directory.
           </p>
@@ -553,7 +553,7 @@
             <span>ReviewBuddy</span>
           </a>
           <p class="footer-brand-note">
-            Self-hosted GitLab merge request reviewer powered by Agno, built for precision,
+            Self-hosted GitLab merge request reviewer powered by LangChain &amp; LangGraph, built for precision,
             safety, and developer trust.
           </p>
         </div>
@@ -589,7 +589,7 @@
       </div>
 
       <div class="footer-bottom">
-        <span>ReviewBuddy · Python 3.15 · Agno · GitLab</span>
+        <span>ReviewBuddy · Python 3.15 · LangGraph · GitLab</span>
         <span>Built for self-hosted engineering teams.</span>
       </div>
     </div>
