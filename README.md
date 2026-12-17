@@ -323,7 +323,8 @@ endpoints.
 
 The `name` must match the folder name. ReviewBuddy loads skills read-only
 through DeepAgents `SkillsMiddleware` for each review (progressive disclosure
-via the `load_skill` tool, without executing scripts). Mount skills only from
+via the `load_skill` tool, with its own call budget separate from
+`review.max_tool_calls`, and without executing scripts). Mount skills only from
 trusted sources so review instructions cannot be tampered with.
 
 Compose mounts `./skills` read-only at `/etc/reviewbuddy/skills`. Set
@@ -385,7 +386,7 @@ docker compose -f compose.yaml -f compose.webhook.yaml up --build -d
 ```
 
 Compose mounts `configuration.yaml` read-only and stores the clone cache, work
-queue, and entity memory in the `reviewbuddy-data` volume at `/data`. To keep an
+queue, and project memory in the `reviewbuddy-data` volume at `/data`. To keep an
 existing config file, set `REVIEWBUDDY_CONFIG_FILE=./config.yaml` in `.env`.
 With plain Docker, mount persistent storage at `/data` and provide
 `/data/config.yaml`, or set `REVIEWBUDDY_CONFIG` to a separate mounted config
