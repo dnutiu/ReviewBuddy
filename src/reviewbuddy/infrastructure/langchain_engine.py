@@ -13,9 +13,10 @@ from typing import Any, Literal
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import ToolCallLimitMiddleware
+from langchain.agents.middleware.types import ModelRequest
 from langchain.agents.structured_output import ProviderStrategy, StructuredOutputError
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.errors import GraphRecursionError
 from pydantic import BaseModel, ValidationError
@@ -65,11 +66,57 @@ def _format_system_prompt(description: str, instructions: Sequence[str]) -> str:
     return "\n\n".join(part for part in parts if part)
 
 
+_TOOL_BUDGET_EXHAUSTED_NOTICE = (
+    "Tool call budget exhausted (0 tool calls remaining). "
+    "Do not call any more tools; return your final complete JSON response now "
+    "based on the evidence already collected."
+)
+
+
+class _ReviewToolCallLimitMiddleware(ToolCallLimitMiddleware):
+    """Enforce the tool-call budget and tell the model to finalize once exhausted."""
+
+    def _with_budget_notice(self, request: ModelRequest) -> ModelRequest:
+        if self.run_limit is None:
+            return request
+        counts = request.state.get("run_tool_call_count") or {}
+        count_key = self.tool_name or "__all__"
+        if counts.get(count_key, 0) < self.run_limit:
+            return request
+        system_message = request.system_message
+        if system_message is None:
+            return request.override(
+                system_message=SystemMessage(content=_TOOL_BUDGET_EXHAUSTED_NOTICE)
+            )
+        if isinstance(system_message.content, str):
+            content = f"{system_message.content}\n\n{_TOOL_BUDGET_EXHAUSTED_NOTICE}"
+        else:
+            parts = [
+                block if isinstance(block, str) else str(block.get("text", ""))
+                for block in system_message.content
+                if isinstance(block, (str, dict))
+            ]
+            content = "".join(parts) + f"\n\n{_TOOL_BUDGET_EXHAUSTED_NOTICE}"
+        return request.override(system_message=SystemMessage(content=content))
+
+    def wrap_model_call(
+        self, request: ModelRequest, handler: Callable[[ModelRequest], Any]
+    ) -> Any:
+        return handler(self._with_budget_notice(request))
+
+    async def awrap_model_call(
+        self, request: ModelRequest, handler: Callable[[ModelRequest], Any]
+    ) -> Any:
+        return await handler(self._with_budget_notice(request))
+
+
 def _agent_recursion_limit(tool_call_limit: int | None) -> int:
-    """Give LangGraph enough supersteps to finish all tool turns plus synthesis."""
+    """Give LangGraph enough supersteps for every middleware hook and tool turn."""
     if tool_call_limit is None:
         return 25
-    return max(50, tool_call_limit * 2 + 15)
+    # Each tool turn executes up to 4 supersteps (before_model, model,
+    # after_model, tools); leave headroom for blocked attempts and final synthesis.
+    return max(60, tool_call_limit * 5 + 20)
 
 
 def create_review_agent(
@@ -93,7 +140,7 @@ def create_review_agent(
             agent_tools.append(skills.tool)
     if tool_call_limit is not None:
         middleware.append(
-            ToolCallLimitMiddleware(
+            _ReviewToolCallLimitMiddleware(
                 run_limit=tool_call_limit,
                 exit_behavior="continue",
             )

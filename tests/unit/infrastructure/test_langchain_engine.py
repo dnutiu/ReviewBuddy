@@ -1282,3 +1282,85 @@ def test_real_create_review_agent_runs_deepagents_skills_and_tool_call_limit(
     assert tool_messages[1].content == "1: enabled = True"
     assert "limit" in tool_messages[2].content.lower()
     source.list_files.assert_not_called()
+    # Once the tool budget is exhausted, the next model turn receives the stop notice.
+    exhausted_system = seen_messages[2][0]
+    assert isinstance(exhausted_system, SystemMessage)
+    assert "Tool call budget exhausted" in exhausted_system.content
+
+
+def test_default_24_sequential_tool_calls_complete_without_hitting_recursion_limit(
+    make_settings, project, merge_request, source, monkeypatch
+):
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import SystemMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    source.read_file.return_value = "1: ok"
+    source.list_files.return_value = "app.py"
+    source.read_patch.return_value = "@@ -1 +1 @@\n+ok"
+
+    turn = [0]
+    final_system_messages: list[str] = []
+
+    class SequentialToolModel(BaseChatModel):
+        @property
+        def _llm_type(self) -> str:
+            return "sequential-24"
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            turn[0] += 1
+            if turn[0] <= 24:
+                return ChatResult(
+                    generations=[
+                        ChatGeneration(
+                            message=AIMessage(
+                                content="",
+                                tool_calls=[
+                                    {
+                                        "id": f"call_{turn[0]}",
+                                        "name": "list_files",
+                                        "args": {"offset": turn[0]},
+                                    }
+                                ],
+                            )
+                        )
+                    ]
+                )
+            if isinstance(messages[0], SystemMessage):
+                final_system_messages.append(str(messages[0].content))
+            return ChatResult(
+                generations=[
+                    ChatGeneration(
+                        message=AIMessage(
+                            content=json.dumps(
+                                {
+                                    "verdict": "clean",
+                                    "summary": "Completed all 24 tool turns.",
+                                    "findings": [],
+                                }
+                            )
+                        )
+                    )
+                ]
+            )
+
+    settings = make_settings(
+        model={"provider": "aws-bedrock", "id": "amazon.nova-pro-v1:0"},
+        review={"max_tool_calls": 24},
+    )
+    monkeypatch.setattr(
+        "reviewbuddy.infrastructure.langchain_engine.build_model",
+        lambda *_args: SequentialToolModel(),
+    )
+
+    result = LangChainReviewEngine(settings, None).review(
+        project, merge_request, source, Patch(), []
+    )
+
+    assert result == ReviewResult("clean", "Completed all 24 tool turns.", [])
+    assert source.list_files.call_count == 24
+    assert len(final_system_messages) == 1
+    assert "Tool call budget exhausted" in final_system_messages[0]
